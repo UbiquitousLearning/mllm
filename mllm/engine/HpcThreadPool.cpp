@@ -1,21 +1,27 @@
 // Copyright (c) MLLM Team.
 // Licensed under the MIT License.
 #include "mllm/engine/HpcThreadPool.hpp"
+
+#include <algorithm>
+#include <cstdint>
+
 #include "mllm/utils/Common.hpp"
 
 namespace mllm {
 
 void HpcThreadPool::push(HpcThreadPoolTask&& task, int task_slot_idx) {
-  int tiles_num = (task.end - task.start) / task.step;
+  if (task.start >= task.end) { return; }
+  MLLM_RT_ASSERT(task.step > 0);
 
-  // There is no need to fall in back to thread pool
-  if (tiles_num <= 1 || task_slot_idx < 0) {
-    for (int i = task.start; i < task.end; i += task.step) { task.func(i); }
+  // Include the last start below end even when the final tile is partial.
+  const int64_t distance = static_cast<int64_t>(task.end) - task.start;
+  const int64_t tiles_num = 1 + (distance - 1) / task.step;
+  if (tiles_num == 1 || thread_cnt_ <= 1 || task_slot_idx < 0 || available_task_slots_ == 0) {
+    for (int64_t i = task.start; i < task.end; i += task.step) { task.func(static_cast<int>(i)); }
     return;
   }
 
-  // Using thread pool
-  splitTask(std::move(task), task_slot_idx);
+  splitTask(std::move(task), task_slot_idx, tiles_num);
 }
 
 void HpcThreadPool::activate() {
@@ -75,52 +81,21 @@ void HpcThreadPool::showCpuTopology() {
 
 void HpcThreadPool::__threadPoolDestroy() { available_task_slots_ = 0; }
 
-void HpcThreadPool::splitTask(HpcThreadPoolTask&& task, int task_slot_idx) {
-  // There are no task slots, use this main thread to compute!
-  if (available_task_slots_ == 0) {
-    for (int i = task.start; i < task.end; i += task.step) { task.func(i); }
-    return;
-  }
-  int tiles_num = (task.end - task.start) / task.step;
-
-  int _cnt = 0;
-  std::vector<int> true_idx(tiles_num);
-  for (int i = task.start; i < task.end; i += task.step) { true_idx[_cnt++] = i; }
-
-  // When tiles_num > thread_cnt. We need to nested for loops. Which means static attach works to one thread.
-  //
-  // NOTE: Static dispatch may have performance issues in bit.LITTLE CPU Arch.
-  //
-  // NOTE: The dispatch logic is below:
-  // e.g.: threads is 4, tiles_name is 12.
-  //  0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3
-  if (tiles_num > thread_cnt_) {
-    // Capture task and true_idx BY VALUE: splitTask's parameters (a moved-in
-    // rvalue task and a stack vector) die when this function returns, but the
-    // worker threads execute this lambda asynchronously — capturing by
-    // reference leaves a dangling reference (use-after-free). This was latent
-    // with 4 lanes and became reachable at 8 lanes.
-    tasks_[task_slot_idx].first = {
-        .func =
-            [tiles_num, task, true_idx, this](int thread_idx) {
-              for (int v = thread_idx; v < tiles_num; v += thread_cnt_) { task.func(true_idx[v]); }
-            },
-        .start = 0,
-        .end = thread_cnt_,
-        .step = 1,
-    };
-    tiles_num = thread_cnt_;
-  } else {
-    tasks_[task_slot_idx].first = {
-        .func = [tiles_num, task, true_idx, this](int thread_idx) { task.func(true_idx[thread_idx]); },
-        .start = 0,
-        .end = tiles_num,
-        .step = 1,
-    };
-  }
-  {
-    for (int i = 1; i < tiles_num; ++i) { *tasks_[task_slot_idx].second[i] = true; }
-  }
+void HpcThreadPool::splitTask(HpcThreadPoolTask&& task, int task_slot_idx, int64_t tiles_num) {
+  const auto lanes = static_cast<int>(std::min<int64_t>(tiles_num, thread_cnt_));
+  // Assign tiles round-robin to the caller and available workers.
+  tasks_[task_slot_idx].first = {
+      .func =
+          [task = std::move(task), tiles_num, lanes](int thread_idx) {
+            for (int64_t tile = thread_idx; tile < tiles_num; tile += lanes) {
+              task.func(static_cast<int>(task.start + tile * task.step));
+            }
+          },
+      .start = 0,
+      .end = lanes,
+      .step = 1,
+  };
+  for (int i = 1; i < lanes; ++i) { *tasks_[task_slot_idx].second[i] = true; }
 
   // Explain why we start a 0 idx function.
   //
@@ -131,7 +106,7 @@ void HpcThreadPool::splitTask(HpcThreadPoolTask&& task, int task_slot_idx) {
   bool complete = true;
   do {
     complete = true;
-    for (int i = 1; i < tiles_num; ++i) {
+    for (int i = 1; i < lanes; ++i) {
       if (*tasks_[task_slot_idx].second[i]) {
         complete = false;
         break;
