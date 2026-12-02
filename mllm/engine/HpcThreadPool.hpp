@@ -12,6 +12,7 @@
 #include <memory>
 #include <functional>
 #include <condition_variable>
+#include <cstdint>
 
 namespace mllm {
 
@@ -21,6 +22,7 @@ namespace mllm {
 inline constexpr int kHpcThreadPoolTaskLimit = 8;
 
 struct HpcThreadPoolTask {
+  // Invoke func for each start + n * step in [start, end). A nonempty range requires step > 0.
   std::function<void(int)> func;
   int start = 0;
   int end = 0;
@@ -59,7 +61,7 @@ class HpcThreadPool {
   void __threadPoolDestroy();
 
  private:
-  void splitTask(HpcThreadPoolTask&& task, int task_slot_idx);
+  void splitTask(HpcThreadPoolTask&& task, int task_slot_idx, int64_t tiles_num);
 
   int thread_cnt_ = 0;
   std::atomic_int available_task_slots_ = 0;
