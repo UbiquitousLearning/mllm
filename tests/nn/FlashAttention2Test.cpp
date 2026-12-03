@@ -4,6 +4,7 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
@@ -13,6 +14,7 @@
 #include "mllm/compile/jit/interpreter/AopsFromJson.hpp"
 #include "mllm/mllm.hpp"
 #include "mllm/nn/Functional.hpp"
+#include "mllm/nn/lmcache/KVHeadStaticCache.hpp"
 
 namespace {
 
@@ -84,6 +86,71 @@ TEST_F(FlashAttention2Test, LegacyEntryStillReadsPaddedBshdCacheViews) {
   const auto dense = flashAttention2(q, k.contiguous(), v.contiguous());
   ASSERT_EQ(actual.shape(), dense.shape());
   for (int64_t i = 0; i < actual.numel(); ++i) { EXPECT_NEAR(actual.ptr<float>()[i], dense.ptr<float>()[i], 1e-4f); }
+}
+
+TEST_F(FlashAttention2Test, ShortAppendsRespectWindowAndIndependentNativeKvSlots) {
+  constexpr int capacity = 272, window = 256, dim = 19, heads = 8, kv_heads = 2;
+  mllm::nn::StaticCache sequence_first(capacity, 2, heads, kv_heads, dim, mllm::kFloat32, mllm::kFloat32);
+  mllm::nn::KVHeadStaticCache head_first(capacity, 2, kv_heads, dim);
+  for (const auto layout : {FlashAttention2Layout::kBSHD, FlashAttention2Layout::kBHSD}) {
+    SCOPED_TRACE(static_cast<int>(layout));
+    const bool bshd = layout == FlashAttention2Layout::kBSHD;
+    auto& cache = bshd ? static_cast<mllm::nn::AbstractStaticCache&>(sequence_first)
+                       : static_cast<mllm::nn::AbstractStaticCache&>(head_first);
+    cache.clearCache();
+    ASSERT_EQ(cache.getCurrentSeqCnt(0), 0);
+    ASSERT_EQ(cache.getCurrentSeqCnt(1), 0);
+    auto storage = bshd ? sequence_first.getVCacheBuffer(0) : head_first.getVCacheBuffer(0);
+    std::fill_n(storage.ptr<float>(), storage.numel(), 16384.f);  // Unpublished values must not contribute.
+    const auto read = [&](int slot) { return bshd ? sequence_first.getKVCache(slot) : head_first.getKVCache(slot); };
+    auto append = [&](int slot, int position, int count, float offset) {
+      const auto value = [&](int h, int t, int d) { return offset + 1024 * h + position + t + d / 8.f; };
+      if (bshd) {
+        // Use the BSHD cache's direct producer view. Transposing a padded
+        // BHSD view with the dense Transpose op would alter the input values.
+        auto [k, v] = sequence_first.preGetKVWriteLocation(slot, count);
+        std::fill_n(k.ptr<float>(), k.numel(), 0.f);
+        for (int t = 0; t < count; ++t) {
+          for (int h = 0; h < kv_heads; ++h) {
+            for (int d = 0; d < dim; ++d) { *v.ptrAt<float>({0, t, h * dim + d}) = value(h, t, d); }
+          }
+        }
+        return read(slot);
+      }
+      auto v = Tensor::empty({1, kv_heads, count, dim}, mllm::kFloat32, mllm::kCPU).alloc();
+      for (int h = 0; h < kv_heads; ++h) {
+        for (int t = 0; t < count; ++t) {
+          for (int d = 0; d < dim; ++d) { *v.ptrAt<float>({0, h, t, d}) = value(h, t, d); }
+        }
+      }
+      return head_first.updateKVCache(slot, Tensor::zeros(v.shape(), mllm::kFloat32, mllm::kCPU), v);
+    };
+
+    append(1, 0, 3, 4096.f);
+    append(0, 0, 247, 0.f);
+    for (int position : {247, 255}) {
+      const auto [k, v] = append(0, position, 8, 0.f);
+      const auto q_shape = bshd ? Tensor::shape_t{1, 8, heads, dim} : Tensor::shape_t{1, heads, 8, dim};
+      const auto q = Tensor::zeros(q_shape, mllm::kFloat32, mllm::kCPU);
+      ASSERT_TRUE(mllm::nn::functional::supportsCpuFlashAttention2Prefill(q, k, v, layout));
+      const auto y = flashAttention2(q, k, v, layout, true, window);
+      ASSERT_EQ(y.shape(), q.shape());
+      for (int t = 0; t < 8; ++t) {
+        const int last = position + t;
+        const double mean = (std::max(0, last - window + 1) + last) / 2.0;
+        for (int h = 0; h < heads; ++h) {
+          for (int d = 0; d < dim; ++d) {
+            const auto actual = *y.cptrAt<float>({0, bshd ? t : h, bshd ? h : t, d});
+            EXPECT_NEAR(actual, mean + 1024 * (h / (heads / kv_heads)) + d / 8.0, 1e-3);
+          }
+        }
+      }
+      EXPECT_EQ(cache.getCurrentSeqCnt(0), position + 8);
+      EXPECT_EQ(cache.getCurrentSeqCnt(1), 3);
+      EXPECT_EQ(*v.cptrAt<float>({0, bshd ? 0 : 1, bshd ? 1 : 0, 0}), 1024.f);
+      EXPECT_EQ(*read(1)[1].cptrAt<float>({0, bshd ? 2 : 1, bshd ? 1 : 2, dim - 1}), 5122.f + (dim - 1) / 8.f);
+    }
+  }
 }
 
 TEST_F(FlashAttention2Test, ValidatesLayoutAndGeometry) {
