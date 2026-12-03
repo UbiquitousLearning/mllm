@@ -134,6 +134,14 @@ endif()
 target_link_libraries(MllmCPUBackend PUBLIC MllmRT)
 target_compile_options(MllmCPUBackend PUBLIC ${MLLM_CPU_BACKEND_COMPILE_OPTIONS})
 
+if(MLLM_BUILD_ARM_BACKEND AND CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+  # ARM FA2 classifies the scaled maximum before taking the identity update.
+  # Keep that check even when the Android task enables -ffast-math.
+  set_property(
+    SOURCE ${CMAKE_CURRENT_LIST_DIR}/ops/FlashAttention2Op.cpp
+    APPEND PROPERTY COMPILE_OPTIONS -fno-finite-math-only)
+endif()
+
 # ONLY APPLE CAN DO !
 # Processing OpenMP
 if(MLLM_KERNEL_USE_THREADS AND MLLM_KERNEL_THREADS_VENDOR_OPENMP)

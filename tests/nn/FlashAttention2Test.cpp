@@ -5,7 +5,10 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <stdexcept>
 
 #include "mllm/compile/ir/Trace.hpp"
@@ -161,6 +164,49 @@ TEST_F(FlashAttention2Test, ValidatesLayoutAndGeometry) {
   EXPECT_THROW(flashAttention2(q, short_k, short_k), std::invalid_argument);
   EXPECT_THROW(flashAttention2(q, k, k, static_cast<FlashAttention2Layout>(99)), std::invalid_argument);
   EXPECT_EQ(flashAttention2(q, short_k, short_k, FlashAttention2Layout::kBSHD, false).shape(), q.shape());
+}
+
+TEST_F(FlashAttention2Test, LegacySingleQueryRescalesWhenMaximumRises) {
+  constexpr int dim = 32;
+  auto q = Tensor::zeros({1, 1, 1, dim}, mllm::kFloat32, mllm::kCPU);
+  auto k = Tensor::zeros({1, 4, 1, dim}, mllm::kFloat32, mllm::kCPU);
+  auto v = Tensor::zeros(k.shape(), mllm::kFloat32, mllm::kCPU);
+  q.ptr<float>()[0] = 1.f;
+  constexpr float scores[] = {1.f, 1.f, 8.f, 8.f};
+  constexpr float values[] = {12.f, -3.f, 2.f, 4.f};
+  double numerator = 0, denominator = 0;
+  for (int t = 0; t < 4; ++t) {
+    *k.ptrAt<float>({0, t, 0, 0}) = scores[t];
+    *v.ptrAt<float>({0, t, 0, 0}) = values[t];
+    const double p = std::exp((scores[t] - scores[3]) / std::sqrt(static_cast<double>(dim)));
+    denominator += p;
+    numerator += p * values[t];
+  }
+  const auto result = flashAttention2(q, k, v);
+  const double reference = numerator / denominator;
+  EXPECT_NEAR(result.ptr<float>()[0], reference, 3e-4 + 2e-4 * std::abs(reference));
+}
+
+TEST_F(FlashAttention2Test, LegacySingleQueryRetainsNonfiniteAndRejectsEmptyKv) {
+  constexpr int dim = 32;
+  auto q = Tensor::zeros({1, 1, 1, dim}, mllm::kFloat32, mllm::kCPU);
+  auto k = Tensor::zeros({1, 4, 1, dim}, mllm::kFloat32, mllm::kCPU);
+  const auto v = Tensor::zeros(k.shape(), mllm::kFloat32, mllm::kCPU);
+  q.ptr<float>()[0] = 1.f;
+  // A floating-point infinity constant can disappear under the test TU's
+  // Android fast-math flags. Write its FP32 object representation instead.
+  constexpr uint32_t positive_infinity_bits = 0x7f800000U;
+  auto* leading_key = k.ptrAt<float>({0, 0, 0, 0});
+  std::memcpy(leading_key, &positive_infinity_bits, sizeof(positive_infinity_bits));
+  ASSERT_EQ(std::bit_cast<uint32_t>(*leading_key), positive_infinity_bits);
+  const auto result = flashAttention2(q, k, v);
+  for (int d = 0; d < dim; ++d) {
+    // Test code can inherit the Android fast-math flags; classify the output bits.
+    EXPECT_GT(std::bit_cast<uint32_t>(result.ptr<float>()[d]) & 0x7fffffffU, 0x7f800000U);
+  }
+  const auto empty = Tensor::empty({1, 0, 1, dim}, mllm::kFloat32, mllm::kCPU);
+  EXPECT_THROW((void)flashAttention2(q, empty, empty), std::invalid_argument);
+  EXPECT_THROW((void)flashAttention2(q, empty, empty, FlashAttention2Layout::kBSHD, true, 1), std::invalid_argument);
 }
 
 TEST_F(FlashAttention2Test, ModelRoutingKeepsSingleQueryAndNonFp32OnIncumbent) {

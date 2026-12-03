@@ -51,6 +51,12 @@ void CPUFlashAttention2Op::forward(const std::vector<Tensor>& inputs, std::vecto
                                && Q.numel() <= INT32_MAX && K.numel() <= INT32_MAX && V.numel() <= INT32_MAX;
   if (!options_.use_tiled && legacy_geometry) {
 #if defined(MLLM_HOST_ARCH_ARM64) || defined(MLLM_HOST_ARCH_ARM)
+    if (shape.query_tokens == 1) {
+      flash_attn2::fwd_bshd<flash_attn2::details::__ArmArchTag, float, float, float, float, float, true, true, true>(
+          shape.batch, shape.query_heads, shape.kv_heads, shape.query_tokens, shape.kv_tokens, shape.query_dim, Q.ptr<float>(),
+          K.ptr<float>(), V.ptr<float>(), O.ptr<float>(), threads);
+      return;
+    }
     flash_attn2::fwd_bshd<flash_attn2::details::__ArmArchTag, float, float, float, float, float, true, true>(
         shape.batch, shape.query_heads, shape.kv_heads, shape.query_tokens, shape.kv_tokens, shape.query_dim, Q.ptr<float>(),
         K.ptr<float>(), V.ptr<float>(), O.ptr<float>(), threads);

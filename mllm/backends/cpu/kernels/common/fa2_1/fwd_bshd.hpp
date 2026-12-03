@@ -23,7 +23,7 @@ namespace mllm::cpu::flash_attn2 {
 // QKV is BSHD
 // H_KV should <= H_Q
 template<typename __ArchTag, typename __QDType, typename __KDType, typename __VDType, typename __ODType, typename __AccDType,
-         bool high_precession_exp = true, bool skip_identity_rescale = false>
+         bool high_precession_exp = true, bool skip_identity_rescale = false, bool exact_identity_rescale = false>
 void fwd_bshd(int32_t B, int32_t H_Q, int32_t H_KV, int32_t S_Q, int32_t S_KV, int32_t D, const __QDType* __restrict__ __q,
               __KDType* __k, __VDType* __v, __ODType* __restrict__ __out, int32_t thread_count) {
   int32_t head_repeat_times = H_Q / H_KV;
@@ -71,9 +71,14 @@ void fwd_bshd(int32_t B, int32_t H_Q, int32_t H_KV, int32_t S_Q, int32_t S_KV, i
           scores_max = std::max(scores_max_prev, acc_s);
           const __AccDType scale_delta = scores_max_prev * scale - scores_max * scale;
           // A zero delta gives exp2(0) == 1. Skip both that call and a
-          // full read/write pass over the output accumulator. Testing the
-          // computed delta preserves the old path for non-finite values.
-          const bool keep_accumulator = skip_identity_rescale && scale_delta == 0;
+          // full read/write pass over the output accumulator. A contracted
+          // multiply-subtract can be nonzero for equal finite maxima, so the
+          // decode specialization tests their equality directly. Preserve the
+          // existing non-finite behavior.
+          const bool keep_accumulator =
+              skip_identity_rescale
+              && (scale_delta == 0
+                  || (exact_identity_rescale && scores_max_prev == scores_max && std::isfinite(scores_max * scale)));
           scores_scale = keep_accumulator ? __AccDType{1} : std::exp2(scale_delta);
           acc_s = std::exp2(acc_s * scale - scores_max * scale);
           scores_sum = acc_s;
