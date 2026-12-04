@@ -1,8 +1,8 @@
 # MiniCPM5 on ARM CPU
 
-This example supports the text-only [`openbmb/MiniCPM5-1B`](https://huggingface.co/openbmb/MiniCPM5-1B) and
+The dense variants use the text-only [`openbmb/MiniCPM5-1B`](https://huggingface.co/openbmb/MiniCPM5-1B) and
 [`openbmb/MiniCPM5-2B`](https://huggingface.co/openbmb/MiniCPM5-2B/tree/0e9c66dce9fedde5ba8663bbcdd54b6810bb929a) checkpoints.
-The runtime contract is batch 1, a 2048-token mobile cache, 16 query heads, 2 native KV heads, and explicit
+Their runtime contract is batch 1, a 2048-token mobile cache, 16 query heads, 2 native KV heads, and explicit
 `head_dim=128`. The implementation keeps KV history at KV-head count and uses a correctness-first eager GQA path;
 it does not materialize a persistent 16-head KV cache.
 
@@ -20,6 +20,32 @@ RoPE limit does not enlarge the runner's supported mobile cache.
 Use the matching checkpoint, runtime config and quantization config together; mixed 1B/2B geometry is rejected.
 The 2B tokenizer vocabulary is unchanged. Its updated history template does not change the supported
 single-user branch; multi-turn history and tool calling remain unsupported.
+
+## MiniCPM5-15B-A2.5B
+
+The same runner supports the [15B-A2.5B checkpoint](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B).
+Its 28 layers use 32 gated query heads and two KV heads. Layer 0 has a dense FFN. Each subsequent layer
+uses a shared expert and selects 16 of 160 routed experts per token. The router selects experts using
+bias-corrected sigmoid scores and weighs their outputs using the normalized original scores scaled by 3.66.
+
+Use the original sharded safetensors checkpoint, its tokenizer, and the MoE-specific configs. Conversion
+keeps embeddings, norms and router parameters in FP32 and packs the other projections with KAI W4A32.
+The converted model occupies 9.50 GB (8.85 GiB). The mobile config uses batch size 1 and a
+2048-token cache shared between the prompt and generated tokens. At this capacity, the FP32 K/V tensors
+occupy 112 MiB. The single-turn CLI supports optional system text and the thinking prefix.
+
+```bash
+python -m pymllm.mobile.utils.mllm_convertor \
+  --input_path /path/to/MiniCPM5-15B-A2.5B \
+  --output_path minicpm5-15b-a2.5b.mllm --model_name MiniCPM5-15B-A2.5B \
+  --cfg_path examples/minicpm5/quant_cfg_15B_A2.5B_w4a32_kai.json \
+  --pipeline w4a32_kai_pipeline --format v2
+
+mllm-minicpm5-runner --model_version v2 --model_path minicpm5-15b-a2.5b.mllm \
+  --config_path examples/minicpm5/config_15B_A2.5B_w4a32_kai.json \
+  --tokenizer_path /path/to/MiniCPM5-15B-A2.5B/tokenizer.json \
+  --prompt "用一句话介绍北京。" --max_new_tokens 64
+```
 
 ## Convert
 
