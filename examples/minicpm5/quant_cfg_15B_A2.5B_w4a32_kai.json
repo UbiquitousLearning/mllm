@@ -1,0 +1,106 @@
+{
+  "^model\\.layers\\.\\d+\\.self_attn\\.q_proj\\.weight": {
+    "hints": {
+      "quant_method": "kai",
+      "kai_matmul_triplet": "f32_qai8dxp_qsi4c32p",
+      "kai_matmul_layout": "mxk_nxk",
+      "kai_matmul_tile_cfg": "qai8dxp1x8_qsi4c32p8x8_1x8x32",
+      "shape": [
+        8192,
+        2048
+      ],
+      "replace": true
+    }
+  },
+  "^model\\.layers\\.\\d+\\.self_attn\\.(k_proj|v_proj)\\.weight": {
+    "hints": {
+      "quant_method": "kai",
+      "kai_matmul_triplet": "f32_qai8dxp_qsi4c32p",
+      "kai_matmul_layout": "mxk_nxk",
+      "kai_matmul_tile_cfg": "qai8dxp1x8_qsi4c32p8x8_1x8x32",
+      "shape": [
+        256,
+        2048
+      ],
+      "replace": true
+    }
+  },
+  "^model\\.layers\\.\\d+\\.self_attn\\.o_proj\\.weight": {
+    "hints": {
+      "quant_method": "kai",
+      "kai_matmul_triplet": "f32_qai8dxp_qsi4c32p",
+      "kai_matmul_layout": "mxk_nxk",
+      "kai_matmul_tile_cfg": "qai8dxp1x8_qsi4c32p8x8_1x8x32",
+      "shape": [
+        2048,
+        4096
+      ],
+      "replace": true
+    }
+  },
+  "^model\\.layers\\.0\\.mlp\\.(gate_proj|up_proj)\\.weight": {
+    "hints": {
+      "quant_method": "kai",
+      "kai_matmul_triplet": "f32_qai8dxp_qsi4c32p",
+      "kai_matmul_layout": "mxk_nxk",
+      "kai_matmul_tile_cfg": "qai8dxp1x8_qsi4c32p8x8_1x8x32",
+      "shape": [
+        8192,
+        2048
+      ],
+      "replace": true
+    }
+  },
+  "^model\\.layers\\.0\\.mlp\\.down_proj\\.weight": {
+    "hints": {
+      "quant_method": "kai",
+      "kai_matmul_triplet": "f32_qai8dxp_qsi4c32p",
+      "kai_matmul_layout": "mxk_nxk",
+      "kai_matmul_tile_cfg": "qai8dxp1x8_qsi4c32p8x8_1x8x32",
+      "shape": [
+        2048,
+        8192
+      ],
+      "replace": true
+    }
+  },
+  "^model\\.layers\\.\\d+\\.mlp\\.(shared_experts|experts\\.\\d+)\\.(gate_proj|up_proj)\\.weight": {
+    "hints": {
+      "quant_method": "kai",
+      "kai_matmul_triplet": "f32_qai8dxp_qsi4c32p",
+      "kai_matmul_layout": "mxk_nxk",
+      "kai_matmul_tile_cfg": "qai8dxp1x8_qsi4c32p8x8_1x8x32",
+      "shape": [
+        512,
+        2048
+      ],
+      "replace": true
+    }
+  },
+  "^model\\.layers\\.\\d+\\.mlp\\.(shared_experts|experts\\.\\d+)\\.down_proj\\.weight": {
+    "hints": {
+      "quant_method": "kai",
+      "kai_matmul_triplet": "f32_qai8dxp_qsi4c32p",
+      "kai_matmul_layout": "mxk_nxk",
+      "kai_matmul_tile_cfg": "qai8dxp1x8_qsi4c32p8x8_1x8x32",
+      "shape": [
+        2048,
+        512
+      ],
+      "replace": true
+    }
+  },
+  "^lm_head\\.weight": {
+    "hints": {
+      "quant_method": "kai",
+      "kai_matmul_triplet": "f32_qai8dxp_qsi4c32p",
+      "kai_matmul_layout": "mxk_nxk",
+      "kai_matmul_tile_cfg": "qai8dxp1x8_qsi4c32p8x8_1x8x32",
+      "shape": [
+        130560,
+        2048
+      ],
+      "replace": true
+    }
+  }
+}

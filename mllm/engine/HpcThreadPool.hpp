@@ -21,6 +21,7 @@ namespace mllm {
 inline constexpr int kHpcThreadPoolTaskLimit = 8;
 
 struct HpcThreadPoolTask {
+  // Invoke func for each start + n * step in [start, end). A nonempty range requires step > 0.
   std::function<void(int)> func;
   int start = 0;
   int end = 0;
