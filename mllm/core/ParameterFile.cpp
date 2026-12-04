@@ -50,7 +50,7 @@ Tensor ParameterFile::pull(const std::string& name) {
   return data_[name];
 }
 
-bool ParameterFile::has(const std::string& name) const { return data_._raw_data().count(name); }
+bool ParameterFile::has(const std::string& name) const { return data_.has(name); }
 
 void ParameterFile::remove(const std::string& name) { data_.remove(name); }
 

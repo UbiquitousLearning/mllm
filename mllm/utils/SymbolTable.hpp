@@ -36,7 +36,7 @@ class SymbolTable {
     symbol_table_.insert({name, v});
   }
 
-  bool has(const KeyT& name) { return symbol_table_.count(name); }
+  bool has(const KeyT& name) const { return symbol_table_.count(name); }
 
   void rename(const KeyT& name, const std::string& new_name) {
     if (!has(name)) {
