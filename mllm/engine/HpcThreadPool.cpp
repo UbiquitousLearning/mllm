@@ -1,10 +1,6 @@
 // Copyright (c) MLLM Team.
 // Licensed under the MIT License.
 #include "mllm/engine/HpcThreadPool.hpp"
-
-#include <algorithm>
-#include <cstdint>
-
 #include "mllm/utils/Common.hpp"
 
 namespace mllm {
@@ -13,15 +9,13 @@ void HpcThreadPool::push(HpcThreadPoolTask&& task, int task_slot_idx) {
   if (task.start >= task.end) { return; }
   MLLM_RT_ASSERT(task.step > 0);
 
-  // Include the last start below end even when the final tile is partial.
-  const int64_t distance = static_cast<int64_t>(task.end) - task.start;
-  const int64_t tiles_num = 1 + (distance - 1) / task.step;
-  if (tiles_num == 1 || thread_cnt_ <= 1 || task_slot_idx < 0 || available_task_slots_ == 0) {
-    for (int64_t i = task.start; i < task.end; i += task.step) { task.func(static_cast<int>(i)); }
+  const auto second_start = static_cast<long long>(task.start) + task.step;
+  if (second_start >= task.end || thread_cnt_ <= 1 || task_slot_idx < 0 || available_task_slots_ == 0) {
+    for (long long start = task.start; start < task.end; start += task.step) { task.func(static_cast<int>(start)); }
     return;
   }
 
-  splitTask(std::move(task), task_slot_idx, tiles_num);
+  splitTask(std::move(task), task_slot_idx);
 }
 
 void HpcThreadPool::activate() {
@@ -81,13 +75,16 @@ void HpcThreadPool::showCpuTopology() {
 
 void HpcThreadPool::__threadPoolDestroy() { available_task_slots_ = 0; }
 
-void HpcThreadPool::splitTask(HpcThreadPoolTask&& task, int task_slot_idx, int64_t tiles_num) {
-  const auto lanes = static_cast<int>(std::min<int64_t>(tiles_num, thread_cnt_));
+void HpcThreadPool::splitTask(HpcThreadPoolTask&& task, int task_slot_idx) {
+  // Include the last start below end even when the final tile is partial.
+  const auto distance = static_cast<long long>(task.end) - task.start;
+  const auto tiles_num = 1 + (distance - 1) / task.step;
+  const int lanes = tiles_num < thread_cnt_ ? static_cast<int>(tiles_num) : thread_cnt_;
   // Assign tiles round-robin to the caller and available workers.
   tasks_[task_slot_idx].first = {
       .func =
           [task = std::move(task), tiles_num, lanes](int thread_idx) {
-            for (int64_t tile = thread_idx; tile < tiles_num; tile += lanes) {
+            for (long long tile = thread_idx; tile < tiles_num; tile += lanes) {
               task.func(static_cast<int>(task.start + tile * task.step));
             }
           },

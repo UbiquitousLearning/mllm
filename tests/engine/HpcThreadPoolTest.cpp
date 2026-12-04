@@ -52,6 +52,8 @@ TEST(HpcThreadPoolTest, CoversHalfOpenRangesOnce) {
   expectVisits(pool, slot, -3, 24, 4, {-3, 1, 5, 9, 13, 17, 21}, true);
   constexpr int end = std::numeric_limits<int>::max();
   expectVisits(pool, slot, end - 3, end, 2, {end - 3, end - 1}, true);
+  constexpr int start = std::numeric_limits<int>::min();
+  expectVisits(pool, slot, start, end, end, {start, start + end, start + end + end}, true);
 
   pool.deactivate();
   pool.releaseTaskSlot(slot);
