@@ -12,7 +12,6 @@
 #include <memory>
 #include <functional>
 #include <condition_variable>
-#include <cstdint>
 
 namespace mllm {
 
@@ -61,7 +60,7 @@ class HpcThreadPool {
   void __threadPoolDestroy();
 
  private:
-  void splitTask(HpcThreadPoolTask&& task, int task_slot_idx, int64_t tiles_num);
+  void splitTask(HpcThreadPoolTask&& task, int task_slot_idx);
 
   int thread_cnt_ = 0;
   std::atomic_int available_task_slots_ = 0;
