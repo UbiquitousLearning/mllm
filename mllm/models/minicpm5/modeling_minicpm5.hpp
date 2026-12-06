@@ -17,7 +17,6 @@
 #include "mllm/nn/Nn.hpp"
 #include "mllm/nn/llm_components/GroupedQueryAttention.hpp"
 #include "mllm/nn/lmcache/KVHeadStaticCache.hpp"
-#include "mllm/utils/Enumerate.hpp"
 
 namespace mllm::models::minicpm5 {
 
@@ -29,10 +28,11 @@ using common::makeRotaryPosEmbedding;
 class MiniCPM5MLP final : public nn::Module {
  public:
   MiniCPM5MLP() = default;
-  MiniCPM5MLP(const std::string& name, const MiniCPM5Config& config) : nn::Module(name) {
-    gate_proj_ = reg<nn::Linear>("gate_proj", config.hidden_size, config.intermediate_size, false, config.linear_impl_type);
-    up_proj_ = reg<nn::Linear>("up_proj", config.hidden_size, config.intermediate_size, false, config.linear_impl_type);
-    down_proj_ = reg<nn::Linear>("down_proj", config.intermediate_size, config.hidden_size, false, config.linear_impl_type);
+  MiniCPM5MLP(const std::string& name, const MiniCPM5Config& config) : MiniCPM5MLP(name, config, config.intermediate_size) {}
+  MiniCPM5MLP(const std::string& name, const MiniCPM5Config& config, int32_t width) : nn::Module(name) {
+    gate_proj_ = reg<nn::Linear>("gate_proj", config.hidden_size, width, false, config.linear_impl_type);
+    up_proj_ = reg<nn::Linear>("up_proj", config.hidden_size, width, false, config.linear_impl_type);
+    down_proj_ = reg<nn::Linear>("down_proj", width, config.hidden_size, false, config.linear_impl_type);
     activation_ = reg<nn::SiLU>("act");
   }
 
@@ -49,6 +49,69 @@ class MiniCPM5MLP final : public nn::Module {
   nn::SiLU activation_;
 };
 
+// The checkpoint has one routing group. Bias changes expert selection only.
+class MiniCPM5SparseMLP final : public nn::Module {
+ public:
+  MiniCPM5SparseMLP() = default;
+  MiniCPM5SparseMLP(const std::string& name, const MiniCPM5Config& config)
+      : nn::Module(name), top_k_(config.experts_per_token), scale_(config.routing_scale) {
+    router_ = reg<nn::Param>("gate.weight", name + ".gate.weight");
+    bias_ = reg<nn::Param>("gate.e_score_correction_bias", name + ".gate.e_score_correction_bias");
+    shared_ = reg<MiniCPM5MLP>("shared_experts", config, config.expert_size * config.num_shared_experts);
+    experts_ = reg<nn::ModuleList<MiniCPM5MLP>>("experts", config.num_experts, config, config.expert_size);
+  }
+
+  std::vector<Tensor> forward(const std::vector<Tensor>& inputs, const std::vector<AnyValue>& args) override {
+    auto input = inputs[0];
+    const int tokens = input.size(1), hidden = input.size(2);
+    auto rows = input.view({tokens, hidden});
+    auto scores = nn::functional::sigmoid(nn::functional::matmul(rows, router_(), false, true));
+    auto choices = nn::functional::topk(scores + bias_().view({1, -1}), top_k_, -1, true, false)[1];
+
+    // Group token rows by expert for prefill. Restore token/route order before
+    // weighting so repeated expert selections across tokens stay independent.
+    const int expert_count = scores.size(1);
+    const int routes = tokens * top_k_;
+    std::vector<std::vector<int32_t>> slots(expert_count);
+    std::vector<int32_t> score_indices(routes), restore(routes);
+    const auto* ids = choices.ptr<int32_t>();
+    for (int slot = 0; slot < routes; ++slot) {
+      slots[ids[slot]].push_back(slot);
+      score_indices[slot] = (slot / top_k_) * expert_count + ids[slot];
+    }
+    auto selected = nn::functional::gather(scores.view({-1}), 0, Tensor::fromVector(score_indices, {routes}, kInt32))
+                        .view({tokens, top_k_});
+    auto weights = (selected / (selected.sum(-1, true) + 1.e-20F)) * scale_;
+    std::vector<Tensor> outputs;
+    int grouped_row = 0;
+    for (int expert = 0; expert < expert_count; ++expert) {
+      if (slots[expert].empty()) continue;
+      std::vector<int32_t> token_ids;
+      for (int slot : slots[expert]) {
+        token_ids.push_back(slot / top_k_);
+        restore[slot] = grouped_row++;
+      }
+      auto expert_input =
+          tokens == 1
+              ? rows
+              : nn::functional::gather(rows, 0, Tensor::fromVector(token_ids, {static_cast<int>(token_ids.size())}, kInt32));
+      outputs.push_back(experts_.list()[expert](expert_input)[0]);
+    }
+    auto grouped = nn::functional::concat(outputs, 0);
+    auto ordered =
+        nn::functional::gather(grouped, 0, Tensor::fromVector(restore, {routes}, kInt32)).view({tokens, top_k_, hidden});
+    auto mixed = nn::functional::matmul(weights.view({tokens, 1, top_k_}), ordered).view(input.shape());
+    return {shared_(input)[0] + mixed};
+  }
+
+ private:
+  nn::Param router_, bias_;
+  nn::ModuleList<MiniCPM5MLP> experts_;
+  MiniCPM5MLP shared_;
+  int32_t top_k_ = 0;
+  float scale_ = 1.0F;
+};
+
 class MiniCPM5Attention final : public nn::Module {
  public:
   MiniCPM5Attention() = default;
@@ -57,7 +120,9 @@ class MiniCPM5Attention final : public nn::Module {
     head_dim_ = config.head_dim;
     query_heads_ = config.num_attention_heads;
     kv_heads_ = config.num_key_value_heads;
-    q_proj_ = reg<nn::Linear>("q_proj", hidden_size_, query_heads_ * head_dim_, config.attention_bias, config.linear_impl_type);
+    gated_ = config.is_moe;
+    q_proj_ = reg<nn::Linear>("q_proj", hidden_size_, (gated_ ? 2 : 1) * query_heads_ * head_dim_, config.attention_bias,
+                              config.linear_impl_type);
     k_proj_ = reg<nn::Linear>("k_proj", hidden_size_, kv_heads_ * head_dim_, config.attention_bias, config.linear_impl_type);
     v_proj_ = reg<nn::Linear>("v_proj", hidden_size_, kv_heads_ * head_dim_, config.attention_bias, config.linear_impl_type);
     o_proj_ = reg<nn::Linear>("o_proj", query_heads_ * head_dim_, hidden_size_, config.attention_bias, config.linear_impl_type);
@@ -72,7 +137,15 @@ class MiniCPM5Attention final : public nn::Module {
     const int32_t sequence = input.shape()[1];
     auto* cache = args[0].get<nn::KVHeadStaticCache*>();
 
-    auto query = q_proj_(input).view({batch, sequence, query_heads_, head_dim_}).transpose(1, 2);
+    auto query = q_proj_(input);
+    auto gate = Tensor::nil();
+    if (gated_) {
+      // The original checkpoint interleaves a query and its gate within each head.
+      auto [q, g] = nn::functional::split<2>(query.view({batch, sequence, query_heads_, 2 * head_dim_}), head_dim_, -1);
+      query = q.contiguous();
+      gate = nn::functional::sigmoid(g.contiguous().view({batch, sequence, query_heads_ * head_dim_}));
+    }
+    query = query.view({batch, sequence, query_heads_, head_dim_}).transpose(1, 2);
     auto key = k_proj_(input).view({batch, sequence, kv_heads_, head_dim_}).transpose(1, 2);
     auto value = v_proj_(input).view({batch, sequence, kv_heads_, head_dim_}).transpose(1, 2);
     query = q_rope_(query, inputs[1], inputs[2]);
@@ -83,12 +156,14 @@ class MiniCPM5Attention final : public nn::Module {
                       ? gqa_decode_(query, cached_key, cached_value)
                       : nn::llm_components::groupedQueryAttention(query, cached_key, cached_value);
     output = output.transpose(1, 2).view({batch, sequence, query_heads_ * head_dim_});
+    if (gated_) output = output * gate;
     return {o_proj_(output)};
   }
 
   int32_t logical_cache_slot_ = 0;
 
  private:
+  bool gated_ = false;
   nn::Linear q_proj_;
   nn::Linear k_proj_;
   nn::Linear v_proj_;
@@ -105,9 +180,15 @@ class MiniCPM5Attention final : public nn::Module {
 class MiniCPM5Decoder final : public nn::Module {
  public:
   MiniCPM5Decoder() = default;
-  MiniCPM5Decoder(const std::string& name, const MiniCPM5Config& config) : nn::Module(name) {
+  MiniCPM5Decoder(const std::string& name, const MiniCPM5Config& config, int32_t layer_index = 0) : nn::Module(name) {
     self_attn_ = reg<MiniCPM5Attention>("self_attn", config);
-    mlp_ = reg<MiniCPM5MLP>("mlp", config);
+    self_attn_.logical_cache_slot_ = layer_index;
+    sparse_ = config.is_moe && layer_index >= config.dense_layers;
+    if (sparse_) {
+      sparse_mlp_ = reg<MiniCPM5SparseMLP>("mlp", config);
+    } else {
+      mlp_ = reg<MiniCPM5MLP>("mlp", config, config.intermediate_size);
+    }
     input_layer_norm_ = reg<nn::RMSNorm>("input_layernorm", config.rms_norm_eps);
     post_attention_layer_norm_ = reg<nn::RMSNorm>("post_attention_layernorm", config.rms_norm_eps);
   }
@@ -115,12 +196,16 @@ class MiniCPM5Decoder final : public nn::Module {
   std::vector<Tensor> forward(const std::vector<Tensor>& inputs, const std::vector<AnyValue>& args) override {
     auto hidden = input_layer_norm_(inputs[0]);
     hidden = self_attn_(hidden, inputs[1], inputs[2], args[0])[0] + inputs[0];
-    return {mlp_(post_attention_layer_norm_(hidden))[0] + hidden};
+    auto normalized = post_attention_layer_norm_(hidden);
+    auto ffn = sparse_ ? sparse_mlp_(normalized)[0] : mlp_(normalized)[0];
+    return {ffn + hidden};
   }
 
   MiniCPM5Attention self_attn_;
 
  private:
+  bool sparse_ = false;
+  MiniCPM5SparseMLP sparse_mlp_;
   MiniCPM5MLP mlp_;
   nn::RMSNorm input_layer_norm_;
   nn::RMSNorm post_attention_layer_norm_;
@@ -131,8 +216,7 @@ class MiniCPM5Text final : public nn::Module {
   MiniCPM5Text() = default;
   MiniCPM5Text(const std::string& name, const MiniCPM5Config& config) : nn::Module(name) {
     embedding_ = reg<nn::Embedding>("embed_tokens", config.vocab_size, config.hidden_size);
-    layers_ = reg<nn::ModuleList<MiniCPM5Decoder>>("layers", config.num_hidden_layers, config);
-    for (auto [slot, layer] : enumerate(layers_.list())) { layer.self_attn_.logical_cache_slot_ = slot; }
+    layers_ = reg<nn::ModuleListWithIdx<MiniCPM5Decoder>>("layers", config.num_hidden_layers, config);
     norm_ = reg<nn::RMSNorm>("norm", config.rms_norm_eps);
   }
 
@@ -144,7 +228,7 @@ class MiniCPM5Text final : public nn::Module {
 
  private:
   nn::Embedding embedding_;
-  nn::ModuleList<MiniCPM5Decoder> layers_;
+  nn::ModuleListWithIdx<MiniCPM5Decoder> layers_;
   nn::RMSNorm norm_;
 };
 

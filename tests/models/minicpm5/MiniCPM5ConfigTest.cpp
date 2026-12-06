@@ -106,3 +106,12 @@ TEST(MiniCPM5ConfigTest, ValidatesEmbeddingAndIndependentLmHead) {
   const auto missing_lm_head = parameterFile(mllm::ModelFileVersion::kV2, {config.vocab_size, config.hidden_size}, false);
   EXPECT_THROW(mllm::models::minicpm5::validateModelConfigMatch(config, missing_lm_head), std::invalid_argument);
 }
+
+TEST(MiniCPM5ConfigTest, RequiresMatchingMoEArchitectureAndRouter) {
+  auto moe = loadConfig("15B_A2.5B");
+  EXPECT_TRUE(mllm::models::minicpm5::matchesOfficialMiniCPM5RuntimeContract(moe));
+  auto dense = parameterFile(mllm::ModelFileVersion::kV2, {moe.vocab_size, moe.hidden_size});
+  EXPECT_THROW(mllm::models::minicpm5::validateModelConfigMatch(moe, dense), std::invalid_argument);
+  moe.experts_per_token = 8;
+  EXPECT_FALSE(mllm::models::minicpm5::matchesOfficialMiniCPM5RuntimeContract(moe));
+}
