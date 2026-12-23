@@ -176,7 +176,7 @@ TEST(ChatPreprocessorTest, SelectsToolTemplateAtRequestTime) {
 #endif
 
 #if MLLM_ENABLE_JINJA_CHAT_TEMPLATE
-// Engine compatibility guards for the vendored jinja.cpp patch set. Each case
+// Engine compatibility guards for the third_party/jinja.cpp fork submodule. Each case
 // mirrors a construct used by an official template that upstream jinja.cpp
 // (or its ordered-JSON mode) did not handle.
 TEST(JinjaChatTemplateTest, AssignsAttributeValuesInsideLoops) {

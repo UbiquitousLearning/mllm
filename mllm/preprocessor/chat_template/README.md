@@ -8,7 +8,7 @@ model configuration selects the backend explicitly:
 - `"chat_template_backend": "builtin"` (default) uses the model's built-in
   C++ formatter and preserves its existing prompt format;
 - `"chat_template_backend": "jinja_required"` renders the official template
-  found in the model directory with the vendored `jinja.cpp` engine.
+  found in the model directory with the `third_party/jinja.cpp` submodule.
 
 The build option `-DMLLM_ENABLE_JINJA_CHAT_TEMPLATE=ON` only controls whether
 Jinja support is present in the binary. A `jinja_required` model fails during

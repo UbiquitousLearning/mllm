@@ -26,7 +26,7 @@ single-user branch; multi-turn history and tool calling remain unsupported.
 `config.json` selects how the runner renders the prompt through
 `chat_template_backend`: `builtin` (default) keeps the byte-stable formatter
 above; `jinja_required` renders the checkpoint's own `chat_template.jinja`,
-discovered next to `tokenizer.json`, with the vendored `jinja.cpp` engine and
+discovered next to `tokenizer.json`, with the `third_party/jinja.cpp` submodule and
 requires a build with `-DMLLM_ENABLE_JINJA_CHAT_TEMPLATE=ON`. A
 `jinja_required` model fails at load time instead of falling back when Jinja
 support or the template is missing. See
