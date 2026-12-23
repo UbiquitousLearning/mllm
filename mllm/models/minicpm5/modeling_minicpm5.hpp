@@ -85,7 +85,7 @@ class MiniCPM5SparseMLP final : public nn::Module {
     std::vector<Tensor> outputs;
     int grouped_row = 0;
     for (int expert = 0; expert < expert_count; ++expert) {
-      if (slots[expert].empty()) continue;
+      if (slots[expert].empty()) { continue; }
       std::vector<int32_t> token_ids;
       for (int slot : slots[expert]) {
         token_ids.push_back(slot / top_k_);
@@ -164,7 +164,7 @@ class MiniCPM5Attention final : public nn::Module {
       output = nn::llm_components::groupedQueryAttention(query, cached_key, cached_value);
     }
     output = output.transpose(1, 2).view({batch, sequence, query_heads_ * head_dim_});
-    if (gated_) output = output * gate;
+    if (gated_) { output = output * gate; }
     return {o_proj_(output)};
   }
 

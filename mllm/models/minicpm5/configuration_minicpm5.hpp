@@ -144,7 +144,7 @@ inline auto matchesOfficialMiniCPM5_1BRuntimeContract(const MiniCPM5Config& conf
 // KAI W4A32 tensors in v2 are flat byte arrays. Check the packed geometry
 // before handing a checkpoint to kernels that use the configured dimensions.
 inline void validateMiniCPM5MoEWeights(const MiniCPM5Config& c, const ParameterFile::ptr_t& file) {
-  if (file->version() != ModelFileVersion::kV2) throw std::invalid_argument("MiniCPM5 MoE requires a v2 model file");
+  if (file->version() != ModelFileVersion::kV2) { throw std::invalid_argument("MiniCPM5 MoE requires a v2 model file"); }
   auto require = [&](const std::string& name, DataTypes dtype, const Tensor::shape_t& shape) {
     if (!file->has(name) || file->pull(name).dtype() != dtype || file->pull(name).shape() != shape) {
       throw std::invalid_argument("MiniCPM5 MoE missing or incompatible parameter: " + name);
@@ -179,7 +179,7 @@ inline void validateMiniCPM5MoEWeights(const MiniCPM5Config& c, const ParameterF
     require(ffn + ".gate.weight", kFloat32, {c.num_experts, c.hidden_size});
     require(ffn + ".gate.e_score_correction_bias", kFloat32, {c.num_experts});
     mlp(ffn + ".shared_experts", c.expert_size * c.num_shared_experts);
-    for (int e = 0; e < c.num_experts; ++e) mlp(ffn + ".experts." + std::to_string(e), c.expert_size);
+    for (int e = 0; e < c.num_experts; ++e) { mlp(ffn + ".experts." + std::to_string(e), c.expert_size); }
   }
 }
 
@@ -198,7 +198,7 @@ inline void validateModelConfigMatch(const MiniCPM5Config& config, const Paramet
   if (parameter_file->has("model.layers.1.mlp.gate.weight") != config.is_moe) {
     throw std::invalid_argument("MiniCPM5 model/config mismatch: routed expert weights do not match the architecture");
   }
-  if (config.is_moe) validateMiniCPM5MoEWeights(config, parameter_file);
+  if (config.is_moe) { validateMiniCPM5MoEWeights(config, parameter_file); }
   const auto embedding = parameter_file->pull(kEmbeddingWeight);
   if (embedding.dtype() != kFloat32) {
     throw std::invalid_argument("MiniCPM5 model/config mismatch: embedding tensor must remain float32");

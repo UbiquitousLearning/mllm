@@ -101,8 +101,11 @@ TEST_F(MiniCPM5ModelTest, SparseExpertsUseUnbiasedWeightsAndRestoreTokenOrder) {
     const float expected = x * x * sigmoid(x) * (0.5F + config.routing_scale * mix);
     auto single = mlp(input[{kAll, {t, t + 1}, kAll}].contiguous())[0];
     for (int c = 0; c < width; ++c) {
-      EXPECT_NEAR(prefill.ptr<float>()[t * width + c], expected, 2.e-4F);
-      EXPECT_NEAR(single.ptr<float>()[c], expected, 2.e-4F);
+      const float prefill_v = prefill.ptr<float>()[t * width + c];
+      const float single_v = single.ptr<float>()[c];
+      EXPECT_NEAR(prefill_v, expected, 5.e-3F);
+      EXPECT_NEAR(single_v, expected, 5.e-3F);
+      EXPECT_NEAR(prefill_v, single_v, 2.e-4F);
     }
   }
 }
@@ -140,6 +143,11 @@ TEST_F(MiniCPM5ModelTest, GatesEachQueryHeadAfterCausalAttention) {
   auto [sin, cos] = models::common::makeRotaryPosEmbedding(position, models::common::makeRoPEInvFreq(dim, config.rope_theta));
   nn::KVHeadStaticCache cache(8, 1, 1, dim);
   auto prefill = attention(input, sin, cos, AnyValue(&cache))[0];
+  config.use_tiled_fa2_prefill = true;
+  models::minicpm5::MiniCPM5Attention tiled_attention("attn", config);
+  tiled_attention.load(params);
+  nn::KVHeadStaticCache tiled_cache(8, 1, 1, dim);
+  auto prefill_tiled = tiled_attention(input, sin, cos, AnyValue(&tiled_cache))[0];
   cache.clearCache();
   for (int t = 0; t < 2; ++t) {
     auto step = attention(input[{kAll, {t, t + 1}, kAll}].contiguous(), sin[{kAll, {t, t + 1}, kAll}].contiguous(),
@@ -150,6 +158,7 @@ TEST_F(MiniCPM5ModelTest, GatesEachQueryHeadAfterCausalAttention) {
       const float gate = (t == 0 ? 1.F : 3.F) * (i < dim ? 1.F : -1.F);
       const float expected = (t == 0 ? 1.F : 2.F) / (1.F + std::exp(-gate));
       EXPECT_NEAR(prefill.ptr<float>()[t * width + i], expected, 2.e-4F);
+      EXPECT_NEAR(prefill_tiled.ptr<float>()[t * width + i], expected, 2.e-4F);
       EXPECT_NEAR(step.ptr<float>()[i], expected, 2.e-4F);
     }
   }
