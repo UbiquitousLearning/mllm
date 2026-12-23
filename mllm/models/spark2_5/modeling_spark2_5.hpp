@@ -51,7 +51,7 @@ class SparkAttention final : public nn::Module {
     history_k_ = Tensor();
     history_v_ = Tensor();
   }
-  int32_t retainedTokens() const { return history_k_.isNil() ? 0 : history_k_.shape()[2]; }
+  [[nodiscard]] int32_t retainedTokens() const { return history_k_.isNil() ? 0 : history_k_.shape()[2]; }
   std::vector<Tensor> forward(const std::vector<Tensor>& x, const std::vector<AnyValue>& args) override {
     const int32_t s = x[0].shape()[1], qdim = c_.num_attention_heads * c_.head_dim,
                   kvdim = c_.num_key_value_heads * c_.head_dim;

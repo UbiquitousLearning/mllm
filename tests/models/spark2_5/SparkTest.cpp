@@ -28,10 +28,16 @@ TEST_F(SparkTest, OfficialConfigAndTemplate) {
   EXPECT_THROW(SparkTokenizer::applyChatTemplate({"", "", true}), std::invalid_argument);
 }
 TEST_F(SparkTest, PretokenizerUnicodeAndDigits) {
-  EXPECT_EQ(sparkPieces(L"12345"), (std::vector<std::wstring>{L"1", L"2", L"3", L"4", L"5"}));
-  EXPECT_EQ(sparkPieces(L"中文hello"), (std::vector<std::wstring>{L"中文", L"hello"}));
-  EXPECT_EQ(sparkPieces(L"e\u0301"), (std::vector<std::wstring>{L"e\u0301"}));
-  EXPECT_EQ(sparkPieces(L" hello"), (std::vector<std::wstring>{L" hello"}));
+  EXPECT_EQ(sparkPieces(U"12345"), (std::vector<std::u32string>{U"1", U"2", U"3", U"4", U"5"}));
+  EXPECT_EQ(sparkPieces(U"中文hello"), (std::vector<std::u32string>{U"中文", U"hello"}));
+  EXPECT_EQ(sparkPieces(U"e\u0301"), (std::vector<std::u32string>{U"e\u0301"}));
+  EXPECT_EQ(sparkPieces(U" hello"), (std::vector<std::u32string>{U" hello"}));
+  // Supplementary-plane letters, combining marks, symbols, and emoji must not truncate on 16-bit wchar_t platforms.
+  const std::string supp = "\xF0\x9D\x90\x80\xF0\xA0\x80\x80 \xF0\x9F\x98\x80\xF0\x9F\x9A\x80 a\xF0\x90\x87\xBD";
+  const auto u32 = utf8ToU32(supp);
+  EXPECT_EQ(u32ToUtf8(u32), supp);
+  EXPECT_EQ(sparkPieces(u32),
+            (std::vector<std::u32string>{U"\U0001D400\U00020000", U" \U0001F600\U0001F680", U" a\U000101FD"}));
 }
 TEST_F(SparkTest, OfficialTokenizerParity) {
   auto* root = std::getenv("MLLM_SPARK_TOKENIZER_FIXTURES");

@@ -73,6 +73,9 @@ The runner does not provide tool execution or a conversation-history API.
 public operations, window/chunk semantics, synthetic model/reset, configuration
 and tokenizer. Official tokenizer parity fixtures may be supplied through
 `MLLM_SPARK_TOKENIZER_FIXTURES` (tokenizer.json and tokenizer_cases.json).
+To regenerate `mllm/models/spark2_5/unicode_ranges.hpp`, install the pinned
+generator dependency with `pip install -r examples/spark2_5/requirements-dev.txt`
+and run `python examples/spark2_5/generate_unicode_ranges.py`.
 Spark requests erf GELU and accurate logistic Sigmoid; existing callers retain
 their default approximations. FP32 runtime calculations are compared with an FP32 official-model oracle;
 this is distinct from bitwise reproduction of the checkpoint's BF16 arithmetic.
