@@ -9,6 +9,9 @@ not compatible with relaxed IEEE semantics. For Android, the validated ISA
 flags are `-march=armv8.2-a+fp16+fp16fml+dotprod+i8mm`; do not append
 `-ffast-math`.
 
+Run the validation and config-path commands below from `examples/ling3` (or
+prefix the relative paths with `examples/ling3/` from the repository root).
+
 Validate the source checkpoint before conversion:
 
 ```bash

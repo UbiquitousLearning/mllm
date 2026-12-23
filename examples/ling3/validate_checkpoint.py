@@ -55,6 +55,7 @@ OFFICIAL_CONTRACT = {
     "topk_method": "noaux_tc",
     "moe_router_enable_expert_bias": True,
     "tie_word_embeddings": False,
+    "hidden_act": "silu",
     "use_qkv_bias": False,
     "pad_token_id": 156892,
     "eos_token_id": 156895,
@@ -197,12 +198,19 @@ def validate_recipe(shapes: dict[str, list[int]], recipe: dict) -> set[str]:
     return matched
 
 
+MAX_SAFETENSORS_HEADER_BYTES = 64 * 1024 * 1024
+
+
 def read_safetensors_header(path: Path) -> dict:
     with path.open("rb") as file:
         raw_length = file.read(8)
         if len(raw_length) != 8:
             raise AssertionError(f"Truncated safetensors header: {path}")
         header_length = struct.unpack("<Q", raw_length)[0]
+        if header_length > MAX_SAFETENSORS_HEADER_BYTES:
+            raise AssertionError(
+                f"Oversized safetensors header in {path}: {header_length} bytes > {MAX_SAFETENSORS_HEADER_BYTES}"
+            )
         raw_header = file.read(header_length)
     if len(raw_header) != header_length:
         raise AssertionError(f"Truncated safetensors metadata: {path}")
@@ -211,6 +219,7 @@ def read_safetensors_header(path: Path) -> dict:
 
 def validate_shards(checkpoint: Path, weight_map: dict[str, str], shapes: dict[str, list[int]]) -> None:
     actual: dict[str, tuple[str, list[int]]] = {}
+    actual_shards: dict[str, str] = {}
     for shard_name in sorted(set(weight_map.values())):
         header = read_safetensors_header(checkpoint / shard_name)
         for name, descriptor in header.items():
@@ -218,12 +227,22 @@ def validate_shards(checkpoint: Path, weight_map: dict[str, str], shapes: dict[s
                 continue
             if name in actual:
                 raise AssertionError(f"Duplicate tensor across shards: {name}")
+            if weight_map.get(name) != shard_name:
+                raise AssertionError(
+                    f"Shard assignment mismatch for {name}: index says {weight_map.get(name)!r}, found in {shard_name!r}"
+                )
             actual[name] = (descriptor["dtype"], descriptor["shape"])
+            actual_shards[name] = shard_name
     if set(actual) != set(shapes):
         raise AssertionError(
             f"Shard tensor set mismatch: missing={sorted(set(shapes) - set(actual))[:8]}, "
             f"extra={sorted(set(actual) - set(shapes))[:8]}"
         )
+    for name, expected_shard in weight_map.items():
+        if actual_shards.get(name) != expected_shard:
+            raise AssertionError(
+                f"Index tensor {name} missing from declared shard {expected_shard!r}"
+            )
     for name, expected_shape in shapes.items():
         expected_dtype = (
             "F32"

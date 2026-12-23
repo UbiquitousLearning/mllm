@@ -209,6 +209,9 @@ class Ling3MoEGate final : public nn::Module {
         }
         ranked_groups[group] = {largest + second_largest, group};
       }
+      if (top_groups_ <= 0 || top_groups_ > static_cast<int>(ranked_groups.size())) {
+        throw std::invalid_argument("Ling-3 routed group count is out of range");
+      }
       std::partial_sort(ranked_groups.begin(), ranked_groups.begin() + top_groups_, ranked_groups.end(),
                         [](const auto& lhs, const auto& rhs) {
                           return lhs.first != rhs.first ? lhs.first > rhs.first : lhs.second < rhs.second;
@@ -220,6 +223,9 @@ class Ling3MoEGate final : public nn::Module {
           const int expert = group * experts_per_group + offset;
           ranked_experts.emplace_back(scores[expert] + bias_values[expert], expert);
         }
+      }
+      if (top_k_ <= 0 || top_k_ > static_cast<int>(ranked_experts.size())) {
+        throw std::invalid_argument("Ling-3 routed expert candidate count is smaller than top_k");
       }
       std::partial_sort(ranked_experts.begin(), ranked_experts.begin() + top_k_, ranked_experts.end(),
                         [](const auto& lhs, const auto& rhs) {

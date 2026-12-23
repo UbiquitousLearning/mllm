@@ -162,7 +162,6 @@ RK_Attr_DbgIRAttr,
 RK_Attr_Last,
 
 };
-    
 
 class Node;
 template<typename T>
@@ -170,4 +169,3 @@ struct NodeRTTIClassOfImpl {
   static inline bool classof(Node* v) { return false; }
 };
 }
-        

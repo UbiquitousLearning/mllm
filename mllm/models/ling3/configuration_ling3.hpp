@@ -62,6 +62,8 @@ struct Ling3Config : protected ConfigFile {
 
     pad_token_id = config.at("pad_token_id");
     eos_token_id = config.at("eos_token_id");
+    end_of_text_token_id = config.value("end_of_text_token_id", end_of_text_token_id);
+    bos_token_id = config.value("bos_token_id", bos_token_id);
     max_cache_length = config.value("max_cache_length", max_cache_length);
     if (config.contains("linear_impl_type")) {
       const auto impl_name = config.at("linear_impl_type").get<std::string>();
@@ -150,7 +152,8 @@ struct Ling3Config : protected ConfigFile {
       throw std::invalid_argument("Ling-3 contains invalid hybrid attention dimensions");
     }
     if (num_experts <= 0 || num_shared_experts != 1 || num_experts_per_tok <= 0 || num_experts_per_tok > num_experts
-        || n_group <= 0 || num_experts % n_group != 0 || topk_group <= 0 || topk_group > n_group || moe_intermediate_size <= 0
+        || n_group <= 0 || num_experts % n_group != 0 || topk_group <= 0 || topk_group > n_group
+        || topk_group * (num_experts / n_group) < num_experts_per_tok || moe_intermediate_size <= 0
         || moe_shared_expert_intermediate_size <= 0 || first_k_dense_replace < 0 || first_k_dense_replace > num_hidden_layers) {
       throw std::invalid_argument("Ling-3 contains invalid MoE dimensions");
     }
