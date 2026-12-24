@@ -14,7 +14,7 @@ from ..quantize.pipeline import (
 )
 
 
-def _load_calibrated_kai_params(args, method: str):
+def _load_calibrated_kai_params(args, method: str, asymmetric: bool):
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
     from ..quantize.gptq import calibrate_and_quantize_kai_w4a32
@@ -44,7 +44,7 @@ def _load_calibrated_kai_params(args, method: str):
     ]
     if args.verbose:
         print(
-            f"[mllm-quant] method={method} device={dev} calib={n_chunks}x{args.calib_seq_len}"
+            f"[mllm-quant] method={method} asymmetric={asymmetric} device={dev} calib={n_chunks}x{args.calib_seq_len}"
         )
 
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -68,6 +68,7 @@ def _load_calibrated_kai_params(args, method: str):
         quantize_lm_head=quantize_lm_head,
         quarot_seed=args.quarot_seed,
         use_r2=not args.no_r2,
+        asymmetric=asymmetric,
         verbose=args.verbose,
     )
     merged = {}
@@ -160,9 +161,8 @@ def main():
 
     # Get params
     if args.pipeline in CALIBRATED_KAI_PIPELINE_METHODS:
-        params = _load_calibrated_kai_params(
-            args, CALIBRATED_KAI_PIPELINE_METHODS[args.pipeline]
-        )
+        method, asymmetric = CALIBRATED_KAI_PIPELINE_METHODS[args.pipeline]
+        params = _load_calibrated_kai_params(args, method, asymmetric)
     else:
         params = convertor.load_model(args.input_path, args.include_prefix)
         if args.include_prefix:

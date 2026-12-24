@@ -2,7 +2,7 @@
 # Licensed under the MIT License.
 import re
 from .quantize_pass import QuantizeBasePass, QuantizePlanPayload
-from .gptq.gptq import PreQuantizedKaiTensor
+from .gptq.gptq import PreQuantizedKaiAsymTensor, PreQuantizedKaiTensor
 from ..convertor import ModelFileV2
 from typing import Dict, List, Any
 from ..ffi import MLLM_FIND_NUMPY_AVAILABLE, MLLM_FIND_TORCH_AVAILABLE
@@ -125,7 +125,7 @@ class QuantizeSolver:
                         aux.add(k)
                 else:
                     for k, v in payload.inputs_dict.items():
-                        if isinstance(v, PreQuantizedKaiTensor):
+                        if isinstance(v, (PreQuantizedKaiTensor, PreQuantizedKaiAsymTensor)):
                             aux.discard(k)
                     for k in payload.outputs_dict.keys():
                         aux.add(k)
@@ -194,7 +194,7 @@ class QuantizeSolver:
 
         for k in sorted(left_name):
             ttt = tensor_dict[k]
-            if isinstance(ttt, PreQuantizedKaiTensor):
+            if isinstance(ttt, (PreQuantizedKaiTensor, PreQuantizedKaiAsymTensor)):
                 # Already emitted via its renamed quantized output (e.g., lm_head.weight -> lm_head_out.weight).
                 continue
             if verbose:

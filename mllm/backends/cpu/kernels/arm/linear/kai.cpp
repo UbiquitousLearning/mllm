@@ -34,6 +34,10 @@
 #include "kai_matmul_clamp_f16_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm.h"
 #include "kai_lhs_quant_pack_qsi8d32pscalef32_f16_neon.h"
 #include "kai_lhs_quant_pack_qsi8d32pscalef32_f32_neon.h"
+#include "kai_matmul_clamp_f32_qsi8d32p1x4_qai4c32p4x4_1x4_neon_dotprod.h"
+#include "kai_matmul_clamp_f32_qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod.h"
+#include "kai_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod.h"
+#include "kai_matmul_clamp_f32_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm.h"
 #include "kai_rhs_pack_nxk_qai4c32p_qau4c32s0s1_f32_f32_f32_neon.h"
 #include "mllm/utils/Common.hpp"
 
@@ -51,6 +55,17 @@ std::string_view tileName(KaiLinear_f32_qai8dxp_qsi4c32p_mxk_nxk::Tiles tile) {
     case Tiles::qai8dxp1x4_qsi4c32p4x4_1x4: return "qai8dxp1x4_qsi4c32p4x4_1x4";
   }
   throw std::invalid_argument("Unsupported KAI W4A32 tile configuration");
+}
+
+std::string_view tileName(KaiLinear_f32_qsi8d32p_qai4c32p_mxk_nxk::Tiles tile) {
+  using Tiles = KaiLinear_f32_qsi8d32p_qai4c32p_mxk_nxk::Tiles;
+  switch (tile) {
+    case Tiles::qsi8d32p1x4_qai4c32p4x4_1x4_neon_dotprod: return "qsi8d32p1x4_qai4c32p4x4_1x4_neon_dotprod";
+    case Tiles::qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod: return "qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod";
+    case Tiles::qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod: return "qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod";
+    case Tiles::qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm: return "qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm";
+  }
+  throw std::invalid_argument("Unsupported KAI f32_qsi8d32p_qai4c32p tile configuration");
 }
 
 }  // namespace
@@ -1058,5 +1073,106 @@ std::unordered_map<KaiLinear_f16_qsi8d32p_qai4c32p_mxk_nxk::Tiles, kai_matmul_cl
           .get_dst_offset = kai_get_dst_offset_matmul_clamp_f16_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm,
           .get_dst_size = kai_get_dst_size_matmul_clamp_f16_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm,
           .run_matmul = kai_run_matmul_clamp_f16_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm}}};
+
+size_t KaiLinear_f32_qsi8d32p_qai4c32p_mxk_nxk::workspace_size(int M, int K, Tiles tile_cfg) {
+  const auto& ukernel = ukernels_.at(tile_cfg);
+  return kai_get_lhs_packed_size_lhs_quant_pack_qsi8d32pscalef32_f32_neon(M, K, 32, ukernel.get_mr(), ukernel.get_kr(),
+                                                                        ukernel.get_sr());
+}
+
+size_t KaiLinear_f32_qsi8d32p_qai4c32p_mxk_nxk::quant_pack_rhs_size(int N, int K, Tiles tile_cfg) {
+  return common::kaiQai4c32pPackedSize(N, K, tileName(tile_cfg));
+}
+
+void KaiLinear_f32_qsi8d32p_qai4c32p_mxk_nxk::quant_pack_rhs_offline(uint8_t* __restrict__ packed_weight,
+                                                                     const float* __restrict__ rhs,
+                                                                     const float* __restrict__ bias, int N, int K,
+                                                                     Tiles tile_cfg) {
+  common::kaiQai4c32pQuantizeAndPack(packed_weight, rhs, bias, N, K, tileName(tile_cfg));
+}
+
+void KaiLinear_f32_qsi8d32p_qai4c32p_mxk_nxk::matmul(float* __restrict__ dst, const float* __restrict__ lhs_fp32,
+                                                     const uint8_t* packed_weight_bias, void* workspace, int M, int K, int N,
+                                                     Tiles tile_cfg, int thread_count) {
+  const auto& ukernel = ukernels_.at(tile_cfg);
+  const size_t mr = ukernel.get_mr();
+  const size_t kr = ukernel.get_kr();
+  const size_t sr = ukernel.get_sr();
+
+  kai_run_lhs_quant_pack_qsi8d32pscalef32_f32_neon(M, K, 32, mr, kr, sr, 0, lhs_fp32, K * sizeof(float), workspace);
+
+  const size_t dst_stride = static_cast<size_t>(N) * sizeof(float);
+  const int m_step = static_cast<int>(ukernel.get_m_step());
+  const int n_step = static_cast<int>(ukernel.get_n_step());
+  const int m_tiles = (M + m_step - 1) / m_step;
+  const int n_tiles = (N + n_step - 1) / n_step;
+  const int tile_count = m_tiles * n_tiles;
+
+  MLLM_CONDITIONAL_PARALLEL_FOR(thread_count > 1, thread_count, tile_idx, 0, tile_count, 1, {
+    const int i_m_step = (tile_idx / n_tiles) * m_step;
+    const int i_n_step = (tile_idx % n_tiles) * n_step;
+
+    const void* lhs_ptr = static_cast<const char*>(workspace) + ukernel.get_lhs_packed_offset(i_m_step, K, 32);
+    const void* rhs_ptr = packed_weight_bias + ukernel.get_rhs_packed_offset(i_n_step, K, 32);
+    float* dst_ptr = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(dst) + ukernel.get_dst_offset(i_m_step, i_n_step, dst_stride));
+
+    const int actual_m = std::min(M - i_m_step, m_step);
+    const int actual_n = std::min(N - i_n_step, n_step);
+
+    ukernel.run_matmul(actual_m, actual_n, K, 32, lhs_ptr, rhs_ptr, dst_ptr, dst_stride, sizeof(float),
+                       -std::numeric_limits<float>::max(), std::numeric_limits<float>::max());
+  });
+}
+
+std::unordered_map<KaiLinear_f32_qsi8d32p_qai4c32p_mxk_nxk::Tiles, kai_matmul_clamp_f32_qsi8d32p_qai4c32p_ukernel>
+    KaiLinear_f32_qsi8d32p_qai4c32p_mxk_nxk::ukernels_ = {
+        {KaiLinear_f32_qsi8d32p_qai4c32p_mxk_nxk::Tiles::qsi8d32p1x4_qai4c32p4x4_1x4_neon_dotprod,
+         {.get_m_step = kai_get_m_step_matmul_clamp_f32_qsi8d32p1x4_qai4c32p4x4_1x4_neon_dotprod,
+          .get_n_step = kai_get_n_step_matmul_clamp_f32_qsi8d32p1x4_qai4c32p4x4_1x4_neon_dotprod,
+          .get_mr = kai_get_mr_matmul_clamp_f32_qsi8d32p1x4_qai4c32p4x4_1x4_neon_dotprod,
+          .get_nr = kai_get_nr_matmul_clamp_f32_qsi8d32p1x4_qai4c32p4x4_1x4_neon_dotprod,
+          .get_kr = kai_get_kr_matmul_clamp_f32_qsi8d32p1x4_qai4c32p4x4_1x4_neon_dotprod,
+          .get_sr = kai_get_sr_matmul_clamp_f32_qsi8d32p1x4_qai4c32p4x4_1x4_neon_dotprod,
+          .get_lhs_packed_offset = kai_get_lhs_packed_offset_matmul_clamp_f32_qsi8d32p1x4_qai4c32p4x4_1x4_neon_dotprod,
+          .get_rhs_packed_offset = kai_get_rhs_packed_offset_matmul_clamp_f32_qsi8d32p1x4_qai4c32p4x4_1x4_neon_dotprod,
+          .get_dst_offset = kai_get_dst_offset_matmul_clamp_f32_qsi8d32p1x4_qai4c32p4x4_1x4_neon_dotprod,
+          .get_dst_size = kai_get_dst_size_matmul_clamp_f32_qsi8d32p1x4_qai4c32p4x4_1x4_neon_dotprod,
+          .run_matmul = kai_run_matmul_clamp_f32_qsi8d32p1x4_qai4c32p4x4_1x4_neon_dotprod}},
+        {KaiLinear_f32_qsi8d32p_qai4c32p_mxk_nxk::Tiles::qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod,
+         {.get_m_step = kai_get_m_step_matmul_clamp_f32_qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod,
+          .get_n_step = kai_get_n_step_matmul_clamp_f32_qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod,
+          .get_mr = kai_get_mr_matmul_clamp_f32_qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod,
+          .get_nr = kai_get_nr_matmul_clamp_f32_qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod,
+          .get_kr = kai_get_kr_matmul_clamp_f32_qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod,
+          .get_sr = kai_get_sr_matmul_clamp_f32_qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod,
+          .get_lhs_packed_offset = kai_get_lhs_packed_offset_matmul_clamp_f32_qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod,
+          .get_rhs_packed_offset = kai_get_rhs_packed_offset_matmul_clamp_f32_qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod,
+          .get_dst_offset = kai_get_dst_offset_matmul_clamp_f32_qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod,
+          .get_dst_size = kai_get_dst_size_matmul_clamp_f32_qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod,
+          .run_matmul = kai_run_matmul_clamp_f32_qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod}},
+        {KaiLinear_f32_qsi8d32p_qai4c32p_mxk_nxk::Tiles::qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod,
+         {.get_m_step = kai_get_m_step_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod,
+          .get_n_step = kai_get_n_step_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod,
+          .get_mr = kai_get_mr_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod,
+          .get_nr = kai_get_nr_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod,
+          .get_kr = kai_get_kr_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod,
+          .get_sr = kai_get_sr_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod,
+          .get_lhs_packed_offset = kai_get_lhs_packed_offset_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod,
+          .get_rhs_packed_offset = kai_get_rhs_packed_offset_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod,
+          .get_dst_offset = kai_get_dst_offset_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod,
+          .get_dst_size = kai_get_dst_size_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod,
+          .run_matmul = kai_run_matmul_clamp_f32_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod}},
+        {KaiLinear_f32_qsi8d32p_qai4c32p_mxk_nxk::Tiles::qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm,
+         {.get_m_step = kai_get_m_step_matmul_clamp_f32_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm,
+          .get_n_step = kai_get_n_step_matmul_clamp_f32_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm,
+          .get_mr = kai_get_mr_matmul_clamp_f32_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm,
+          .get_nr = kai_get_nr_matmul_clamp_f32_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm,
+          .get_kr = kai_get_kr_matmul_clamp_f32_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm,
+          .get_sr = kai_get_sr_matmul_clamp_f32_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm,
+          .get_lhs_packed_offset = kai_get_lhs_packed_offset_matmul_clamp_f32_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm,
+          .get_rhs_packed_offset = kai_get_rhs_packed_offset_matmul_clamp_f32_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm,
+          .get_dst_offset = kai_get_dst_offset_matmul_clamp_f32_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm,
+          .get_dst_size = kai_get_dst_size_matmul_clamp_f32_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm,
+          .run_matmul = kai_run_matmul_clamp_f32_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm}}};
 
 }  // namespace mllm::cpu::arm

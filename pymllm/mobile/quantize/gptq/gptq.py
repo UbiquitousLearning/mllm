@@ -23,10 +23,23 @@ BLOCK_SIZE = 32
 
 @dataclass
 class PreQuantizedKaiTensor:
-    """Pre-quantized block-32 symmetric INT4 weight ready for KleidiAI packing."""
+    """Pre-quantized block-32 symmetric INT4 weight ready for KleidiAI qsi4c32p packing."""
 
     qweight: np.ndarray  # int8 [out_channels, in_channels], values in [-8, 7]
     bf16_scales: np.ndarray  # uint16 [out_channels, in_channels // 32], raw BF16 bits
+    bias: Optional[np.ndarray] = None  # optional float32 [out_channels]
+
+
+@dataclass
+class PreQuantizedKaiAsymTensor:
+    """Pre-quantized block-32 asymmetric INT4 weight ready for KleidiAI qai4c32p packing.
+
+    Dequantization contract: w_deq = q * scale + offset (with q in [-8, 7], offset = -zp * scale).
+    """
+
+    qweight: np.ndarray  # int8 [out_channels, in_channels], values in [-8, 7]
+    scales: np.ndarray  # float32 [out_channels, in_channels // 32]
+    offsets: np.ndarray  # float32 [out_channels, in_channels // 32]
     bias: Optional[np.ndarray] = None  # optional float32 [out_channels]
 
 
@@ -87,6 +100,155 @@ def quantize_block32_mse_rne(
 
     deq = (best_q * best_s_f32).reshape(N, K)
     return best_q.to(torch.int8).reshape(N, K), best_s_u16.squeeze(-1), deq
+
+
+@torch.no_grad()
+def quantize_block32_asym_mse_f32(
+    weight: torch.Tensor,
+    grid_steps: int = 13,
+    min_ratio: float = 0.76,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Block-32 asymmetric INT4 quantizer with FP32 scale and zero-preserving integer zero-point.
+
+    Uses an integer unsigned zero-point ``zp_u in [0, 15]`` mapped to KleidiAI's
+    signed-nibble contract ``w_deq = q * scale + offset`` with ``q in [-8, 7]`` and
+    ``offset = (8 - zp_u) * scale``.  Ensuring ``0.0`` lands on an exact quantization
+    bin avoids systematic bias around the weight distribution mode during GPTQ.
+
+    Returns:
+        (q_int8 [N, K], scales_f32 [N, K // 32], offsets_f32 [N, K // 32], dequant_f32 [N, K])
+    """
+    N, K = weight.shape
+    if K % BLOCK_SIZE != 0:
+        raise ValueError(f"in_channels={K} must be divisible by {BLOCK_SIZE}")
+    wf = weight.float().reshape(N, K // BLOCK_SIZE, BLOCK_SIZE)
+    min_v = wf.amin(dim=-1, keepdim=True)
+    max_v = wf.amax(dim=-1, keepdim=True)
+    center = 0.5 * (max_v + min_v)
+    half = 0.5 * (max_v - min_v)
+
+    best_err = torch.full(
+        (N, K // BLOCK_SIZE, 1), float("inf"), device=weight.device, dtype=torch.float32
+    )
+    best_q = torch.zeros_like(wf)
+    best_s = torch.zeros((N, K // BLOCK_SIZE, 1), device=weight.device, dtype=torch.float32)
+    best_off = torch.zeros((N, K // BLOCK_SIZE, 1), device=weight.device, dtype=torch.float32)
+
+    for ratio in torch.linspace(min_ratio, 1.0, grid_steps, device=weight.device):
+        lo = torch.minimum(center - half * ratio, torch.zeros_like(center))
+        hi = torch.maximum(center + half * ratio, torch.zeros_like(center))
+        scale = (hi - lo) / 15.0
+        inv_s = torch.where(scale > 0, 1.0 / scale, torch.zeros_like(scale))
+        zp_u = torch.clamp(torch.round(-lo * inv_s), 0.0, 15.0)
+        offset = (8.0 - zp_u) * scale
+        q = torch.where(
+            scale > 0,
+            torch.clamp(torch.round((wf - offset) * inv_s), -8.0, 7.0),
+            torch.zeros_like(wf),
+        )
+        err = (wf - (q * scale + offset)).pow(2).sum(dim=-1, keepdim=True)
+        better = err < best_err
+        best_err = torch.where(better, err, best_err)
+        best_q = torch.where(better, q, best_q)
+        best_s = torch.where(better, scale, best_s)
+        best_off = torch.where(better, offset, best_off)
+
+    deq = (best_q * best_s + best_off).reshape(N, K)
+    return (
+        best_q.to(torch.int8).reshape(N, K),
+        best_s.squeeze(-1),
+        best_off.squeeze(-1),
+        deq,
+    )
+
+
+@torch.no_grad()
+def gptq_quantize_qai4c32p(
+    weight: torch.Tensor,
+    hessian: torch.Tensor,
+    percdamp: float = 0.01,
+    mse_clip: bool = True,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Static-group (block-32) asymmetric GPTQ targeting KleidiAI qai4c32p (FP32 scale & offset).
+
+    Returns:
+        (q_int8 [N, K], scales_f32 [N, K // 32], offsets_f32 [N, K // 32], dequant_f32 [N, K])
+    """
+    W = weight.float().clone()
+    N, K = W.shape
+    if K % BLOCK_SIZE != 0:
+        raise ValueError(f"in_channels={K} must be divisible by {BLOCK_SIZE}")
+    H = hessian.float().clone()
+
+    dead = torch.diag(H) == 0
+    H[dead, dead] = 1.0
+    W[:, dead] = 0.0
+
+    damp = percdamp * torch.mean(torch.diag(H))
+    diag = torch.arange(K, device=W.device)
+    H[diag, diag] += damp
+    try:
+        L = torch.linalg.cholesky(H)
+        Hinv = torch.cholesky_inverse(L)
+        Hinv = torch.linalg.cholesky(Hinv, upper=True)
+    except RuntimeError:
+        H[diag, diag] += damp * 10.0
+        L = torch.linalg.cholesky(H)
+        Hinv = torch.cholesky_inverse(L)
+        Hinv = torch.linalg.cholesky(Hinv, upper=True)
+
+    Q_int = torch.zeros((N, K), device=W.device, dtype=torch.int8)
+    S_f32 = torch.zeros((N, K // BLOCK_SIZE), device=W.device, dtype=torch.float32)
+    O_f32 = torch.zeros((N, K // BLOCK_SIZE), device=W.device, dtype=torch.float32)
+    Q_deq = torch.zeros_like(W)
+
+    for blk_idx, i1 in enumerate(range(0, K, BLOCK_SIZE)):
+        i2 = i1 + BLOCK_SIZE
+        W1 = W[:, i1:i2].clone()
+        Q1_int = torch.zeros((N, BLOCK_SIZE), device=W.device, dtype=torch.int8)
+        Q1_deq = torch.zeros_like(W1)
+        Err1 = torch.zeros_like(W1)
+        Hinv1 = Hinv[i1:i2, i1:i2]
+
+        if mse_clip:
+            _, s_blk, off_blk, _ = quantize_block32_asym_mse_f32(
+                W1, grid_steps=13, min_ratio=0.76
+            )
+            s_blk = s_blk.reshape(N)
+            off_blk = off_blk.reshape(N)
+        else:
+            lo = torch.minimum(W1.amin(dim=-1), torch.zeros(N, device=W.device, dtype=W.dtype))
+            hi = torch.maximum(W1.amax(dim=-1), torch.zeros(N, device=W.device, dtype=W.dtype))
+            s_blk = (hi - lo) / 15.0
+            inv_tmp = torch.where(s_blk > 0, 1.0 / s_blk, torch.zeros_like(s_blk))
+            zp_u = torch.clamp(torch.round(-lo * inv_tmp), 0.0, 15.0)
+            off_blk = (8.0 - zp_u) * s_blk
+
+        S_f32[:, blk_idx] = s_blk
+        O_f32[:, blk_idx] = off_blk
+        inv_s = torch.where(s_blk > 0, 1.0 / s_blk, torch.zeros_like(s_blk))
+
+        for i in range(BLOCK_SIZE):
+            w_col = W1[:, i]
+            d = Hinv1[i, i]
+            q_i = torch.where(
+                s_blk > 0,
+                torch.clamp(torch.round((w_col - off_blk) * inv_s), -8.0, 7.0),
+                torch.zeros_like(w_col),
+            )
+            q_val = q_i * s_blk + off_blk
+            Q1_int[:, i] = q_i.to(torch.int8)
+            Q1_deq[:, i] = q_val
+            err = (w_col - q_val) / d
+            W1[:, i:] -= err.unsqueeze(1) * Hinv1[i, i:].unsqueeze(0)
+            Err1[:, i] = err
+
+        Q_int[:, i1:i2] = Q1_int
+        Q_deq[:, i1:i2] = Q1_deq
+        if i2 < K:
+            W[:, i2:] -= Err1 @ Hinv[i1:i2, i2:]
+
+    return Q_int, S_f32, O_f32, Q_deq
 
 
 @torch.no_grad()
@@ -265,8 +427,9 @@ def calibrate_and_quantize_kai_w4a32(
     quarot_seed: int = 42,
     use_r2: bool = True,
     percdamp: float = 0.01,
+    asymmetric: bool = False,
     verbose: bool = False,
-) -> Tuple[Dict[str, torch.Tensor], Dict[str, PreQuantizedKaiTensor]]:
+) -> Tuple[Dict[str, torch.Tensor], Dict[str, object]]:
     """Run offline rotation/scaling + sequential layer-wise GPTQ for KAI W4A32.
 
     Args:
@@ -343,7 +506,7 @@ def calibrate_and_quantize_kai_w4a32(
         else None
     )
 
-    prequant: Dict[str, PreQuantizedKaiTensor] = {}
+    prequant: Dict[str, object] = {}
 
     # Step 3: Sequential layer-by-layer GPTQ with propagated quantized activations
     for layer_idx, layer in enumerate(model.model.layers):
@@ -384,20 +547,32 @@ def calibrate_and_quantize_kai_w4a32(
 
         for mod_name, mod in named_linears.items():
             H = 2.0 * hessians[mod_name] / max(nsamples[mod_name], 1)
-            q_int, s_u16, deq = gptq_quantize_qsi4c32p(
-                mod.weight.data, H, percdamp=percdamp, mse_clip=True
-            )
-            mod.weight.data.copy_(deq.to(mod.weight.dtype))
             bias_np = (
                 mod.bias.detach().float().cpu().numpy().copy()
                 if mod.bias is not None
                 else None
             )
-            prequant[f"{mod_name}.weight"] = PreQuantizedKaiTensor(
-                qweight=q_int.cpu().numpy().copy(),
-                bf16_scales=s_u16.cpu().numpy().copy(),
-                bias=bias_np,
-            )
+            if asymmetric:
+                q_int, s_f32, off_f32, deq = gptq_quantize_qai4c32p(
+                    mod.weight.data, H, percdamp=percdamp, mse_clip=True
+                )
+                mod.weight.data.copy_(deq.to(mod.weight.dtype))
+                prequant[f"{mod_name}.weight"] = PreQuantizedKaiAsymTensor(
+                    qweight=q_int.cpu().numpy().copy(),
+                    scales=s_f32.cpu().numpy().copy(),
+                    offsets=off_f32.cpu().numpy().copy(),
+                    bias=bias_np,
+                )
+            else:
+                q_int, s_u16, deq = gptq_quantize_qsi4c32p(
+                    mod.weight.data, H, percdamp=percdamp, mse_clip=True
+                )
+                mod.weight.data.copy_(deq.to(mod.weight.dtype))
+                prequant[f"{mod_name}.weight"] = PreQuantizedKaiTensor(
+                    qweight=q_int.cpu().numpy().copy(),
+                    bf16_scales=s_u16.cpu().numpy().copy(),
+                    bias=bias_np,
+                )
         del hessians
 
         next_inputs: List[torch.Tensor] = []
@@ -421,20 +596,32 @@ def calibrate_and_quantize_kai_w4a32(
             H_lm += x.T @ x
             n_lm += x.shape[0]
         H_lm = 2.0 * H_lm / max(n_lm, 1)
-        q_lm, s_lm, deq_lm = gptq_quantize_qsi4c32p(
-            model.lm_head.weight.data, H_lm, percdamp=percdamp, mse_clip=True
-        )
-        model.lm_head.weight.data.copy_(deq_lm.to(model.lm_head.weight.dtype))
         bias_np = (
             model.lm_head.bias.detach().float().cpu().numpy().copy()
             if model.lm_head.bias is not None
             else None
         )
-        prequant["lm_head.weight"] = PreQuantizedKaiTensor(
-            qweight=q_lm.cpu().numpy().copy(),
-            bf16_scales=s_lm.cpu().numpy().copy(),
-            bias=bias_np,
-        )
+        if asymmetric:
+            q_lm, s_lm, off_lm, deq_lm = gptq_quantize_qai4c32p(
+                model.lm_head.weight.data, H_lm, percdamp=percdamp, mse_clip=True
+            )
+            model.lm_head.weight.data.copy_(deq_lm.to(model.lm_head.weight.dtype))
+            prequant["lm_head.weight"] = PreQuantizedKaiAsymTensor(
+                qweight=q_lm.cpu().numpy().copy(),
+                scales=s_lm.cpu().numpy().copy(),
+                offsets=off_lm.cpu().numpy().copy(),
+                bias=bias_np,
+            )
+        else:
+            q_lm, s_lm, deq_lm = gptq_quantize_qsi4c32p(
+                model.lm_head.weight.data, H_lm, percdamp=percdamp, mse_clip=True
+            )
+            model.lm_head.weight.data.copy_(deq_lm.to(model.lm_head.weight.dtype))
+            prequant["lm_head.weight"] = PreQuantizedKaiTensor(
+                qweight=q_lm.cpu().numpy().copy(),
+                bf16_scales=s_lm.cpu().numpy().copy(),
+                bias=bias_np,
+            )
         if verbose:
             print("[mllm-quant] GPTQ lm_head done")
 

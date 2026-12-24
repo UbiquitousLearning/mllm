@@ -10,7 +10,9 @@ import torch.nn as nn
 from pymllm.mobile.quantize.gptq import (
     bf16_bits_to_fp32,
     fp32_to_bf16_bits_rne,
+    gptq_quantize_qai4c32p,
     gptq_quantize_qsi4c32p,
+    quantize_block32_asym_mse_f32,
     quantize_block32_mse_rne,
 )
 from pymllm.mobile.quantize.spinquant import (
@@ -170,6 +172,39 @@ class QuaRotGPTQTest(unittest.TestCase):
         self.assertGreaterEqual(int(q_int.min().item()), -8)
         self.assertLessEqual(int(q_int.max().item()), 7)
         self.assertLess(err_gptq, err_rtn * 0.6)
+
+    def test_asymmetric_qai4c32p_gptq_beats_symmetric_on_skewed_weights(self):
+        torch.manual_seed(99)
+        N, K = 32, 64
+        X = torch.randn(256, K)
+        # Skewed non-zero-mean weights where asymmetric offset provides extra precision
+        W = torch.randn(N, K) * 0.15 + 0.35
+        Y_ref = X @ W.T
+
+        q_mse, s_mse, o_mse, deq_mse = quantize_block32_asym_mse_f32(W)
+        self.assertEqual(q_mse.dtype, torch.int8)
+        self.assertGreaterEqual(int(q_mse.min().item()), -8)
+        self.assertLessEqual(int(q_mse.max().item()), 7)
+        recon = (
+            q_mse.float().reshape(N, 2, 32) * s_mse.unsqueeze(-1) + o_mse.unsqueeze(-1)
+        ).reshape(N, K)
+        self.assertLess((recon - deq_mse).abs().max().item(), 1e-6)
+
+        # Verify integer zero-point contract: offset / scale is an exact integer in [-7, 8]
+        # so 0.0 lands on an exact quantization bin whenever 0 lies in the block range.
+        ratio_zp = o_mse / s_mse.clamp(min=1e-12)
+        self.assertLess((ratio_zp - torch.round(ratio_zp)).abs().max().item(), 1e-5)
+
+        H = 2.0 * (X.T @ X) / X.shape[0]
+        _, _, W_sym = gptq_quantize_qsi4c32p(W, H, percdamp=0.01, mse_clip=True)
+        q_asym, s_asym, o_asym, W_asym = gptq_quantize_qai4c32p(
+            W, H, percdamp=0.01, mse_clip=True
+        )
+        self.assertGreaterEqual(int(q_asym.min().item()), -8)
+        self.assertLessEqual(int(q_asym.max().item()), 7)
+        err_sym = (Y_ref - X @ W_sym.T).pow(2).mean().item()
+        err_asym = (Y_ref - X @ W_asym.T).pow(2).mean().item()
+        self.assertLess(err_asym, err_sym * 0.5)
 
 
 if __name__ == "__main__":
