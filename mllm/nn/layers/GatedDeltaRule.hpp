@@ -13,6 +13,7 @@ class GatedDeltaRule : public Layer {
   GatedDeltaRule();
   explicit GatedDeltaRule(const aops::GatedDeltaRuleOpOptions& options);
   explicit GatedDeltaRule(bool state_inplace);
+  GatedDeltaRule(bool state_inplace, int32_t num_householder);
 
   MLLM_LAYER_ANY_INPUTS_2_OUTPUTS_FORWARD
 };

@@ -154,6 +154,55 @@ float decayAndDotNormalized(float* state, const float* normalized_key, float dec
   return dot;
 }
 
+float dotNormalized(const float* state, const float* normalized_key, int length) {
+  float dot = 0.0F;
+  int index = 0;
+#if defined(__aarch64__)
+  float32x4_t sum = vdupq_n_f32(0.0F);
+  for (; index + 4 <= length; index += 4) {
+    sum = vmlaq_f32(sum, vld1q_f32(state + index), vld1q_f32(normalized_key + index));
+  }
+  dot = vaddvq_f32(sum);
+#endif
+  for (; index < length; ++index) { dot += state[index] * normalized_key[index]; }
+  return dot;
+}
+
+void updateStateNormalized(float* state, const float* normalized_key, float delta, int length) {
+  int index = 0;
+#if defined(__aarch64__)
+  for (; index + 4 <= length; index += 4) {
+    float32x4_t state_value = vld1q_f32(state + index);
+    state_value = vmlaq_n_f32(state_value, vld1q_f32(normalized_key + index), delta);
+    vst1q_f32(state + index, state_value);
+  }
+#endif
+  for (; index < length; ++index) { state[index] += delta * normalized_key[index]; }
+}
+
+float squaredNormSingle(const float* vec, int length) {
+  float norm_sq = 0.0F;
+  int index = 0;
+#if defined(__aarch64__)
+  float32x4_t sum = vdupq_n_f32(0.0F);
+  for (; index + 4 <= length; index += 4) {
+    const float32x4_t val = vld1q_f32(vec + index);
+    sum = vmlaq_f32(sum, val, val);
+  }
+  norm_sq = vaddvq_f32(sum);
+#endif
+  for (; index < length; ++index) { norm_sq += vec[index] * vec[index]; }
+  return norm_sq;
+}
+
+void scaleVector(const float* src, float scale, float* dst, int length) {
+  int index = 0;
+#if defined(__aarch64__)
+  for (; index + 4 <= length; index += 4) { vst1q_f32(dst + index, vmulq_n_f32(vld1q_f32(src + index), scale)); }
+#endif
+  for (; index < length; ++index) { dst[index] = src[index] * scale; }
+}
+
 float updateAndDotNormalized(float* state, const float* normalized_key, const float* normalized_query, float delta,
                              int length) {
   float dot = 0.0F;
@@ -362,6 +411,110 @@ void gatedDeltaRuleF32(const float* q, const float* k, const float* v, const flo
 
   MLLM_CONDITIONAL_PARALLEL_FOR(use_parallel, scheduled_lanes, lane, 0, scheduled_lanes, 1,
                                 { run_lane(static_cast<int>(lane)); });
+}
+
+void gatedDeltaProductF32(const float* q, const float* k, const float* v, const float* a, const float* b, const float* a_log,
+                          const float* dt_bias, float* state, float* output, int batch_size, int sequence_length,
+                          int num_key_heads, int num_value_heads, int key_head_dim, int value_head_dim, int num_householder,
+                          int thread_count) {
+  if (num_householder == 1) {
+    gatedDeltaRuleF32(q, k, v, a, b, a_log, dt_bias, state, output, batch_size, sequence_length, num_key_heads, num_value_heads,
+                      key_head_dim, value_head_dim, thread_count);
+    return;
+  }
+  if (q == nullptr || k == nullptr || v == nullptr || a == nullptr || b == nullptr || a_log == nullptr || dt_bias == nullptr
+      || state == nullptr || output == nullptr) {
+    throw std::invalid_argument("Gated delta product received a null pointer");
+  }
+  if (batch_size <= 0 || sequence_length <= 0 || num_key_heads <= 0 || num_value_heads <= 0 || key_head_dim <= 0
+      || value_head_dim <= 0 || num_householder <= 0 || num_value_heads % num_key_heads != 0 || thread_count <= 0) {
+    throw std::invalid_argument("Gated delta product received an invalid shape");
+  }
+
+  const int key_head_repeats = num_value_heads / num_key_heads;
+  const float query_dim_scale = 1.0F / std::sqrt(static_cast<float>(key_head_dim));
+  const std::size_t q_head_count =
+      static_cast<std::size_t>(batch_size) * sequence_length * static_cast<std::size_t>(num_key_heads);
+  const std::size_t k_head_count = q_head_count * static_cast<std::size_t>(num_householder);
+
+  std::vector<float> normalized_q(q_head_count * key_head_dim);
+  std::vector<float> normalized_k(k_head_count * key_head_dim);
+
+  for (std::size_t idx = 0; idx < q_head_count; ++idx) {
+    const std::size_t base = idx * key_head_dim;
+    const float q_scale = query_dim_scale / std::sqrt(squaredNormSingle(q + base, key_head_dim) + 1.0e-6F);
+    scaleVector(q + base, q_scale, normalized_q.data() + base, key_head_dim);
+  }
+  for (std::size_t idx = 0; idx < k_head_count; ++idx) {
+    const std::size_t base = idx * key_head_dim;
+    const float k_scale = 1.0F / std::sqrt(squaredNormSingle(k + base, key_head_dim) + 1.0e-6F);
+    scaleVector(k + base, k_scale, normalized_k.data() + base, key_head_dim);
+  }
+
+  const int task_count = batch_size * num_value_heads;
+  const std::size_t recurrence_work =
+      static_cast<std::size_t>(task_count) * sequence_length * num_householder * value_head_dim * key_head_dim;
+  const int parallel_lanes = std::min({thread_count, task_count, availableCpuCount(thread_count), kMaxParallelGDNLanes});
+  const bool use_parallel = parallel_lanes > 1 && recurrence_work >= kMinParallelGDNWork;
+
+  const auto run_task = [&](int combined_task) {
+    const int batch = combined_task / num_value_heads;
+    const int value_head = combined_task % num_value_heads;
+    const int key_head = value_head / key_head_repeats;
+    const float neg_a = -std::exp(a_log[value_head]);
+    const float dt_b = dt_bias[value_head];
+    const std::size_t state_base =
+        (static_cast<std::size_t>(batch) * num_value_heads + value_head) * value_head_dim * key_head_dim;
+
+    std::vector<float> betas(num_householder);
+    std::vector<const float*> k_ptrs(num_householder);
+    std::vector<const float*> v_ptrs(num_householder);
+
+    for (int token = 0; token < sequence_length; ++token) {
+      const std::size_t tok_idx = static_cast<std::size_t>(batch) * sequence_length + token;
+      const std::size_t gate_index = tok_idx * num_value_heads + value_head;
+      const float decay = std::exp(neg_a * stableSoftplus(a[gate_index] + dt_b));
+
+      const float* q_ptr = normalized_q.data() + (tok_idx * num_key_heads + key_head) * key_head_dim;
+      for (int s = 0; s < num_householder; ++s) {
+        const std::size_t step_b_idx = (tok_idx * num_householder + s) * num_value_heads + value_head;
+        betas[s] = stableSigmoid(b[step_b_idx]);
+        k_ptrs[s] = normalized_k.data() + ((tok_idx * num_householder + s) * num_key_heads + key_head) * key_head_dim;
+        v_ptrs[s] = v + step_b_idx * value_head_dim;
+      }
+      float* out_ptr = output + gate_index * value_head_dim;
+
+      // Keep each state row [Dk] hot in L1/registers across all M Householder steps.
+      for (int value_dim = 0; value_dim < value_head_dim; ++value_dim) {
+        float* state_row = state + state_base + static_cast<std::size_t>(value_dim) * key_head_dim;
+
+        // Step 0 applies decay + first Householder update.
+        const float dot0 = decayAndDotNormalized(state_row, k_ptrs[0], decay, key_head_dim);
+        const float delta0 = (v_ptrs[0][value_dim] - dot0) * betas[0];
+        updateStateNormalized(state_row, k_ptrs[0], delta0, key_head_dim);
+
+        // Intermediate steps 1 .. M-2 apply pure Householder updates (no decay).
+        for (int s = 1; s + 1 < num_householder; ++s) {
+          const float dot_s = dotNormalized(state_row, k_ptrs[s], key_head_dim);
+          const float delta_s = (v_ptrs[s][value_dim] - dot_s) * betas[s];
+          updateStateNormalized(state_row, k_ptrs[s], delta_s, key_head_dim);
+        }
+
+        // Final step M-1 fuses state update with query dot-product read.
+        const int last = num_householder - 1;
+        const float dot_last = dotNormalized(state_row, k_ptrs[last], key_head_dim);
+        const float delta_last = (v_ptrs[last][value_dim] - dot_last) * betas[last];
+        out_ptr[value_dim] = updateAndDotNormalized(state_row, k_ptrs[last], q_ptr, delta_last, key_head_dim);
+      }
+    }
+  };
+
+  const int scheduled_lanes = use_parallel ? parallel_lanes : 1;
+  MLLM_CONDITIONAL_PARALLEL_FOR(use_parallel, scheduled_lanes, lane, 0, scheduled_lanes, 1, {
+    for (int combined_task = static_cast<int>(lane); combined_task < task_count; combined_task += scheduled_lanes) {
+      run_task(combined_task);
+    }
+  });
 }
 
 }  // namespace mllm::cpu::gdn

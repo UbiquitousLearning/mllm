@@ -685,8 +685,10 @@ BaseOp::ptr_t __parallelLinearFromJson(const nlohmann::json& json) {
 
 BaseOp::ptr_t __gatedDeltaRuleFromJson(const nlohmann::json& json) {
   aops::GatedDeltaRuleOpOptions options;
-  if (json.contains("op_options") && json["op_options"].contains("state_inplace")) {
-    options.state_inplace = json["op_options"]["state_inplace"];
+  if (json.contains("op_options")) {
+    const auto& opts = json["op_options"];
+    if (opts.contains("state_inplace")) { options.state_inplace = opts["state_inplace"]; }
+    if (opts.contains("num_householder")) { options.num_householder = opts["num_householder"]; }
   }
   DeviceTypes backend = DeviceTypes::kCPU;
   if (json.contains("backend")) { backend = str2DeviceType(json["backend"]); }

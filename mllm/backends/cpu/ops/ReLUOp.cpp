@@ -22,7 +22,8 @@ void CPUReLUOp::forward(const std::vector<Tensor>& inputs, std::vector<Tensor>& 
 #if defined(MLLM_HOST_ARCH_ARM64) || defined(MLLM_HOST_ARCH_ARM)
       arm::relu_fp32(input_ptr, output_ptr, input.numel(), options_.getThreads());
 #else
-      NYI("ReLU not supported for Other Architectures instead of ARM64");
+      const size_t n = input.numel();
+      for (size_t i = 0; i < n; ++i) { output_ptr[i] = input_ptr[i] > 0.0F ? input_ptr[i] : 0.0F; }
 #endif
       break;
     }
@@ -32,7 +33,11 @@ void CPUReLUOp::forward(const std::vector<Tensor>& inputs, std::vector<Tensor>& 
 #if defined(MLLM_HOST_ARCH_ARM64) || defined(MLLM_HOST_ARCH_ARM)
       arm::relu_fp16(input_ptr, output_ptr, input.numel(), options_.getThreads());
 #else
-      NYI("ReLU not supported for Other Architectures instead of ARM64");
+      const size_t n = input.numel();
+      for (size_t i = 0; i < n; ++i) {
+        const float v = static_cast<float>(input_ptr[i]);
+        output_ptr[i] = static_cast<mllm_fp16_t>(v > 0.0F ? v : 0.0F);
+      }
 #endif
       break;
     }
