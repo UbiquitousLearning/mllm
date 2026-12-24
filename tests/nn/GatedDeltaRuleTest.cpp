@@ -212,6 +212,103 @@ TEST_F(GatedDeltaRuleTest, TraceAndSerializationPreserveStateSemantics) {
   ASSERT_NE(restored, nullptr);
   EXPECT_EQ(restored->getOpType(), mllm::OpTypes::kGatedDeltaRule);
   EXPECT_TRUE(std::static_pointer_cast<mllm::aops::GatedDeltaRuleOp>(restored)->options().state_inplace);
+  EXPECT_EQ(std::static_pointer_cast<mllm::aops::GatedDeltaRuleOp>(restored)->options().num_householder, 1);
+}
+
+TEST_F(GatedDeltaRuleTest, Householder3ProductMatchesStepwiseReferenceAndSerializes) {
+  constexpr int kBatch = 1;
+  constexpr int kSequence = 3;
+  constexpr int kKeyHeads = 2;
+  constexpr int kValueHeads = 6;
+  constexpr int kKeyDim = 8;
+  constexpr int kValueDim = 4;
+  static constexpr int kM = 3;
+
+  auto q = patterned({kBatch, kSequence, kKeyHeads, kKeyDim}, 0.03F);
+  auto k = patterned({kBatch, kSequence, kM * kKeyHeads, kKeyDim}, 0.05F);
+  auto v = patterned({kBatch, kSequence, kM * kValueHeads, kValueDim}, 0.07F);
+  auto a = patterned({kBatch, kSequence, kValueHeads}, 0.09F, -0.2F);
+  auto b = patterned({kBatch, kSequence, kM * kValueHeads}, 0.11F);
+  auto a_log = patterned({kValueHeads}, 0.13F, -0.4F);
+  auto dt_bias = patterned({kValueHeads}, 0.15F, -0.1F);
+  auto state = patterned({kBatch, kValueHeads, kValueDim, kKeyDim}, 0.017F);
+  auto ref_state = state.toVector<float>();
+
+  // Independent scalar reference: decay on sub-step 0 only, M Householder steps, query read after step M-1.
+  const auto qv = q.toVector<float>();
+  const auto kv = k.toVector<float>();
+  const auto vv = v.toVector<float>();
+  const auto av = a.toVector<float>();
+  const auto bv = b.toVector<float>();
+  const auto alv = a_log.toVector<float>();
+  const auto dtv = dt_bias.toVector<float>();
+  std::vector<float> ref_out(static_cast<std::size_t>(kBatch) * kSequence * kValueHeads * kValueDim, 0.0F);
+  const int repeats = kValueHeads / kKeyHeads;
+  const float q_dim_scale = 1.0F / std::sqrt(static_cast<float>(kKeyDim));
+  for (int vh = 0; vh < kValueHeads; ++vh) {
+    const int kh = vh / repeats;
+    const std::size_t sbase = static_cast<std::size_t>(vh) * kValueDim * kKeyDim;
+    for (int t = 0; t < kSequence; ++t) {
+      const float decay = std::exp(-std::exp(alv[vh]) * stableSoftplus(av[t * kValueHeads + vh] + dtv[vh]));
+      for (int vd = 0; vd < kValueDim; ++vd) {
+        for (int d = 0; d < kKeyDim; ++d) { ref_state[sbase + vd * kKeyDim + d] *= decay; }
+      }
+      for (int s = 0; s < kM; ++s) {
+        const std::size_t kb = ((t * kM + s) * kKeyHeads + kh) * kKeyDim;
+        float k_sq = 0.0F;
+        for (int d = 0; d < kKeyDim; ++d) { k_sq += kv[kb + d] * kv[kb + d]; }
+        const float k_sc = 1.0F / std::sqrt(k_sq + 1.0e-6F);
+        const float beta = stableSigmoid(bv[(t * kM + s) * kValueHeads + vh]);
+        const std::size_t vb = ((t * kM + s) * kValueHeads + vh) * kValueDim;
+        for (int vd = 0; vd < kValueDim; ++vd) {
+          float dot = 0.0F;
+          for (int d = 0; d < kKeyDim; ++d) { dot += ref_state[sbase + vd * kKeyDim + d] * kv[kb + d] * k_sc; }
+          const float delta = (vv[vb + vd] - dot) * beta;
+          for (int d = 0; d < kKeyDim; ++d) { ref_state[sbase + vd * kKeyDim + d] += delta * kv[kb + d] * k_sc; }
+        }
+      }
+      const std::size_t qb = (t * kKeyHeads + kh) * kKeyDim;
+      float q_sq = 0.0F;
+      for (int d = 0; d < kKeyDim; ++d) { q_sq += qv[qb + d] * qv[qb + d]; }
+      const float q_sc = q_dim_scale / std::sqrt(q_sq + 1.0e-6F);
+      for (int vd = 0; vd < kValueDim; ++vd) {
+        float acc = 0.0F;
+        for (int d = 0; d < kKeyDim; ++d) { acc += ref_state[sbase + vd * kKeyDim + d] * qv[qb + d] * q_sc; }
+        ref_out[(t * kValueHeads + vh) * kValueDim + vd] = acc;
+      }
+    }
+  }
+
+  class GatedDeltaProductModule final : public mllm::nn::Module {
+   public:
+    GatedDeltaProductModule() : Module("gdp3") {
+      gdp_ = reg<mllm::nn::GatedDeltaRule>("gdp", /*state_inplace=*/false, /*num_householder=*/kM);
+    }
+    std::vector<Tensor> forward(const std::vector<Tensor>& inputs, const std::vector<mllm::AnyValue>&) override {
+      auto [out, st] = gdp_(inputs[0], inputs[1], inputs[2], inputs[3], inputs[4], inputs[5], inputs[6], inputs[7]);
+      return {out, st};
+    }
+
+   private:
+    mllm::nn::GatedDeltaRule gdp_;
+  };
+
+  GatedDeltaProductModule mod;
+  const auto outputs = mod(q, k, v, a, b, a_log, dt_bias, state);
+  ASSERT_EQ(outputs.size(), 2);
+  EXPECT_EQ(outputs[0].shape(), (Tensor::shape_t{kBatch, kSequence, kValueHeads, kValueDim}));
+  expectNear(outputs[0], ref_out, 1.0e-5F);
+  expectNear(outputs[1], ref_state, 1.0e-5F);
+
+  auto ir_context = mllm::ir::trace(mod, q, k, v, a, b, a_log, dt_bias, state);
+  auto op = findOp<mllm::ir::linalg::GatedDeltaRuleOp>(ir_context->topLevelOp());
+  ASSERT_NE(op, nullptr);
+  const auto options = mllm::jit::binary::dumpLinalgIROptions(op);
+  EXPECT_EQ(options.at("num_householder").get<int32_t>(), kM);
+  const auto restored = mllm::jit::interpreter::aopsFromJson(
+      nlohmann::json{{"op_type", "GatedDeltaRule"}, {"backend", "CPU"}, {"op_options", options}});
+  ASSERT_NE(restored, nullptr);
+  EXPECT_EQ(std::static_pointer_cast<mllm::aops::GatedDeltaRuleOp>(restored)->options().num_householder, kM);
 }
 
 }  // namespace

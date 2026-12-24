@@ -159,7 +159,7 @@ nlohmann::json dumpCausalDepthwiseConv1DOpIROptions(const ir::linalg::LinalgIROp
 
 nlohmann::json dumpGatedDeltaRuleOpIROptions(const ir::linalg::LinalgIROp::ptr_t& op) {
   const auto options = static_cast<aops::GatedDeltaRuleOp*>(op->getAOp())->options();
-  return {{"state_inplace", options.state_inplace}};
+  return {{"state_inplace", options.state_inplace}, {"num_householder", options.num_householder}};
 }
 
 nlohmann::json dumpGroupedQueryAttentionOpIROptions(const ir::linalg::LinalgIROp::ptr_t& op) {

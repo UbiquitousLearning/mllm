@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <stdexcept>
+
 #include "mllm/core/DataTypes.hpp"
 #include "mllm/core/DeviceTypes.hpp"
 #include "mllm/core/SlicePrimitives.hpp"
@@ -40,6 +42,13 @@ class StaticCache : public AbstractStaticCache {
 
   void setCurrentSeqCnt(int32_t seq) override {
     for (int32_t layer_idx = 0; layer_idx < layer_nums_; ++layer_idx) { current_seq_cnt_[layer_idx] = seq; }
+  }
+
+  void setLayerSeqCnt(int32_t layer_idx, int32_t seq) {
+    if (layer_idx < 0 || layer_idx >= layer_nums_ || seq < 0 || seq > max_cache_length_) {
+      throw std::out_of_range("StaticCache::setLayerSeqCnt index or sequence length out of range");
+    }
+    current_seq_cnt_[layer_idx] = seq;
   }
 
   void clearCache() override {

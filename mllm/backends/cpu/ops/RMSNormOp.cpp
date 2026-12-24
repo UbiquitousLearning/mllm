@@ -14,6 +14,7 @@ CPURMSNormOp::CPURMSNormOp(const aops::RMSNormOpOptions& options) : aops::RMSNor
 void CPURMSNormOp::forward(const std::vector<Tensor>& inputs, std::vector<Tensor>& outputs) {
   auto& i = inputs[0];
   auto& o = outputs[0];
+  const auto& w = (inputs.size() >= 2 && !inputs[1].isNil()) ? inputs[1] : weight_;
 
   // Should support [B, S, H ,D] and [B, S, H * D]
   auto x_shape = i.shape();
@@ -30,11 +31,11 @@ void CPURMSNormOp::forward(const std::vector<Tensor>& inputs, std::vector<Tensor
       case kFloat32: {
         MLLM_CONDITIONAL_PARALLEL_FOR(options_.getThreads() > 1, options_.getThreads(), other_dim, 0, other_dim_size, 1, {
 #if defined(MLLM_HOST_ARCH_X86_64) || defined(MLLM_HOST_ARCH_X86)
-          x86::rmsnorm_fp32(i.ptr<mllm_fp32_t>() + other_dim * D, weight_.ptr<mllm_fp32_t>(),
+          x86::rmsnorm_fp32(i.ptr<mllm_fp32_t>() + other_dim * D, w.ptr<mllm_fp32_t>(),
                             o.ptr<mllm_fp32_t>() + other_dim * D, D, options_.epsilon, options_.add_unit_offset,
                             options_.getThreads());
 #elif defined(MLLM_HOST_ARCH_ARM64) || defined(MLLM_HOST_ARCH_ARM)
-  arm::rmsnorm_fp32_inplace(i.ptr<mllm_fp32_t>() + other_dim * D, weight_.ptr<mllm_fp32_t>(),
+  arm::rmsnorm_fp32_inplace(i.ptr<mllm_fp32_t>() + other_dim * D, w.ptr<mllm_fp32_t>(),
                           o.ptr<mllm_fp32_t>() + other_dim * D, D, options_.epsilon, options_.add_unit_offset,
                           options_.getThreads());
 #endif
@@ -46,7 +47,7 @@ void CPURMSNormOp::forward(const std::vector<Tensor>& inputs, std::vector<Tensor
 #if defined(MLLM_HOST_ARCH_X86_64) || defined(MLLM_HOST_ARCH_X86)
           NYI("Unsupported data type");
 #elif defined(MLLM_HOST_ARCH_ARM64) || defined(MLLM_HOST_ARCH_ARM)
-        arm::rmsnorm_fp16_inplace(i.ptr<mllm_fp16_t>() + other_dim * D, weight_.ptr<mllm_fp16_t>(),
+        arm::rmsnorm_fp16_inplace(i.ptr<mllm_fp16_t>() + other_dim * D, w.ptr<mllm_fp16_t>(),
                           o.ptr<mllm_fp16_t>() + other_dim * D, D, options_.epsilon, options_.add_unit_offset,
                           options_.getThreads());
 #endif
@@ -62,11 +63,11 @@ void CPURMSNormOp::forward(const std::vector<Tensor>& inputs, std::vector<Tensor
     case kFloat32: {
       MLLM_CONDITIONAL_PARALLEL_FOR(options_.getThreads() > 1, options_.getThreads(), other_dim, 0, other_dim_size, 1, {
 #if defined(MLLM_HOST_ARCH_X86_64) || defined(MLLM_HOST_ARCH_X86)
-        x86::rmsnorm_fp32(i.ptr<mllm_fp32_t>() + other_dim * D, weight_.ptr<mllm_fp32_t>(),
+        x86::rmsnorm_fp32(i.ptr<mllm_fp32_t>() + other_dim * D, w.ptr<mllm_fp32_t>(),
                           o.ptr<mllm_fp32_t>() + other_dim * D, D, options_.epsilon, options_.add_unit_offset,
                           options_.getThreads());
 #elif defined(MLLM_HOST_ARCH_ARM64) || defined(MLLM_HOST_ARCH_ARM)
-  arm::rmsnorm_fp32(i.ptr<mllm_fp32_t>() + other_dim * D, weight_.ptr<mllm_fp32_t>(),
+  arm::rmsnorm_fp32(i.ptr<mllm_fp32_t>() + other_dim * D, w.ptr<mllm_fp32_t>(),
                           o.ptr<mllm_fp32_t>() + other_dim * D, D, options_.epsilon, options_.add_unit_offset,
                           options_.getThreads());
 #endif
@@ -78,7 +79,7 @@ void CPURMSNormOp::forward(const std::vector<Tensor>& inputs, std::vector<Tensor
 #if defined(MLLM_HOST_ARCH_X86_64) || defined(MLLM_HOST_ARCH_X86)
         NYI("Unsupported data type");
 #elif defined(MLLM_HOST_ARCH_ARM64) || defined(MLLM_HOST_ARCH_ARM)
-        arm::rmsnorm_fp16(i.ptr<mllm_fp16_t>() + other_dim * D, weight_.ptr<mllm_fp16_t>(),
+        arm::rmsnorm_fp16(i.ptr<mllm_fp16_t>() + other_dim * D, w.ptr<mllm_fp16_t>(),
                           o.ptr<mllm_fp16_t>() + other_dim * D, D, options_.epsilon, options_.add_unit_offset,
                           options_.getThreads());
 #endif

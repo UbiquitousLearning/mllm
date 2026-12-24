@@ -10,11 +10,12 @@ namespace mllm::aops {
 
 struct GatedDeltaRuleOpOptions : public BaseOpOptions<GatedDeltaRuleOpOptions> {
   bool state_inplace = false;
+  int32_t num_householder = 1;
 };
 
-// Stateful grouped-head gated delta recurrence.
-// Inputs: q/k [B, S, Hk, Dk], v [B, S, Hv, Dv], a/b [B, S, Hv],
-// A_log/dt_bias [Hv], state [B, Hv, Dv, Dk].
+// Stateful grouped-head gated delta recurrence (and Gated DeltaProduct when num_householder > 1).
+// Inputs (M = num_householder): q [B, S, Hk, Dk], k [B, S, M*Hk, Dk], v [B, S, M*Hv, Dv],
+// a [B, S, Hv], b [B, S, M*Hv], A_log/dt_bias [Hv], state [B, Hv, Dv, Dk].
 // Outputs: output [B, S, Hv, Dv], updated_state [B, Hv, Dv, Dk].
 class GatedDeltaRuleOp : public BaseOp {
  public:
