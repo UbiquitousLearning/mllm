@@ -2,6 +2,7 @@
 # Licensed under the MIT License.
 import re
 from .quantize_pass import QuantizeBasePass, QuantizePlanPayload
+from .gptq.gptq import PreQuantizedKaiTensor
 from ..convertor import ModelFileV2
 from typing import Dict, List, Any
 from ..ffi import MLLM_FIND_NUMPY_AVAILABLE, MLLM_FIND_TORCH_AVAILABLE
@@ -123,6 +124,9 @@ class QuantizeSolver:
                     for k in payload.outputs_dict.keys():
                         aux.add(k)
                 else:
+                    for k, v in payload.inputs_dict.items():
+                        if isinstance(v, PreQuantizedKaiTensor):
+                            aux.discard(k)
                     for k in payload.outputs_dict.keys():
                         aux.add(k)
 
@@ -189,9 +193,12 @@ class QuantizeSolver:
         cast_left_2_fp32 = kwargs.get("cast_left_2_fp32", False)
 
         for k in sorted(left_name):
+            ttt = tensor_dict[k]
+            if isinstance(ttt, PreQuantizedKaiTensor):
+                # Already emitted via its renamed quantized output (e.g., lm_head.weight -> lm_head_out.weight).
+                continue
             if verbose:
                 print(k)
-            ttt = tensor_dict[k]
             if cast_left_2_fp32:
                 if MLLM_FIND_TORCH_AVAILABLE and isinstance(ttt, torch.Tensor):
                     ttt = ttt.to(torch.float32)

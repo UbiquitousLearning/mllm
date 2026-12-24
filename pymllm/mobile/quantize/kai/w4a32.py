@@ -10,6 +10,7 @@ from ...ffi import (
     MLLM_FIND_TORCH_AVAILABLE,
 )
 from ..quantize_pass import QuantizeBasePass, QuantizePlanPayload
+from ..gptq.gptq import PreQuantizedKaiTensor
 
 if MLLM_FIND_TORCH_AVAILABLE:
     import torch
@@ -25,7 +26,7 @@ class W4A32KAIQuantizePass(QuantizeBasePass):
         self, quantize_config, tensor_dict: Dict, **kwargs
     ) -> QuantizePlanPayload:
         replace: bool = quantize_config["replace"]
-        rename: str = quantize_config["rename"] if not replace else None
+        rename: str = quantize_config.get("rename")
 
         if len(tensor_dict) not in (1, 2):
             raise ValueError("KAI W4A32 expects one weight and an optional bias")
@@ -38,7 +39,11 @@ class W4A32KAIQuantizePass(QuantizeBasePass):
         if not replace and not rename:
             raise ValueError("KAI W4A32 requires a non-empty rename when replace=false")
 
-        actual_shape = list(tensor_dict[weight_keys[0]].shape)
+        raw_weight = tensor_dict[weight_keys[0]]
+        if isinstance(raw_weight, PreQuantizedKaiTensor):
+            actual_shape = list(raw_weight.qweight.shape)
+        else:
+            actual_shape = list(raw_weight.shape)
         if len(actual_shape) != 2 or any(dimension <= 0 for dimension in actual_shape):
             raise ValueError("KAI W4A32 weight must be a non-empty rank-2 tensor")
         expected_shape = quantize_config.get("shape")
@@ -50,17 +55,22 @@ class W4A32KAIQuantizePass(QuantizeBasePass):
             raise ValueError(
                 "KAI W4A32 bias shape must match the weight output channels"
             )
+        if (
+            isinstance(raw_weight, PreQuantizedKaiTensor)
+            and raw_weight.bias is not None
+            and list(raw_weight.bias.shape) != [actual_shape[0]]
+        ):
+            raise ValueError(
+                "KAI W4A32 pre-quantized bias shape must match the weight output channels"
+            )
 
         ret = QuantizePlanPayload()
         ret.inputs_num = len(tensor_dict)
         ret.inputs_dict = tensor_dict
 
-        if replace:
-            ret.outputs_num = 1
-            ret.outputs_dict = {weight_keys[0]: None}
-        else:
-            ret.outputs_num = 1
-            ret.outputs_dict = {rename: None}
+        output_name = rename if rename else weight_keys[0]
+        ret.outputs_num = 1
+        ret.outputs_dict = {output_name: None}
         return ret
 
     def match(self, quantize_config, tensor_dict: Dict, **kwargs) -> bool:
@@ -73,6 +83,48 @@ class W4A32KAIQuantizePass(QuantizeBasePass):
         return True
 
     def run(self, quantize_config, tensor_dict: Dict, **kwargs) -> Dict:
+        tile_cfg_name = quantize_config["kai_matmul_tile_cfg"]
+        rename: str = quantize_config.get("rename")
+
+        weight_keys = [k for k in tensor_dict if k.endswith(".weight")]
+        bias_keys = [k for k in tensor_dict if k.endswith(".bias")]
+        if len(weight_keys) != 1 or len(bias_keys) > 1:
+            raise ValueError(
+                "KAI W4A32 expects exactly one weight and at most one bias"
+            )
+        w_key = weight_keys[0]
+        raw_weight = tensor_dict[w_key]
+
+        if isinstance(raw_weight, PreQuantizedKaiTensor):
+            qweight_t: Tensor = from_numpy(
+                np.ascontiguousarray(raw_weight.qweight, dtype=np.int8)
+            )
+            qweight_t.set_name(w_key)
+            scales_t: Tensor = from_numpy(
+                np.ascontiguousarray(raw_weight.bf16_scales, dtype=np.uint16)
+            )
+            bias_t: Tensor = Tensor()
+            if bias_keys:
+                b_raw = tensor_dict[bias_keys[0]]
+                if isinstance(b_raw, Tensor):
+                    bias_t = b_raw
+                elif MLLM_FIND_TORCH_AVAILABLE and isinstance(b_raw, torch.Tensor):
+                    bias_t = from_torch(b_raw.to(torch.float32).contiguous())
+                else:
+                    bias_t = from_numpy(np.ascontiguousarray(b_raw, dtype=np.float32))
+            elif raw_weight.bias is not None:
+                bias_t = from_numpy(
+                    np.ascontiguousarray(raw_weight.bias, dtype=np.float32)
+                )
+
+            packed: Tensor = tvm_ffi.get_global_func(
+                "mllm.quantize_pack.KaiLinear_f32_qai8dxp_qsi4c32p_mxk_nxk_prequant"
+            )(tile_cfg_name, qweight_t, scales_t, bias_t)
+            output_name = rename if rename else packed.name
+            if output_name != packed.name:
+                packed.set_name(output_name)
+            return {output_name: packed}
+
         normalized_tensor_dict = {}
 
         # Preprocess
@@ -92,32 +144,13 @@ class W4A32KAIQuantizePass(QuantizeBasePass):
                     f"KAI W4A32 does not support tensor type {type(v).__name__} for {k}"
                 )
 
-        # Processing
-        tile_cfg_name = quantize_config["kai_matmul_tile_cfg"]
-        weight: Tensor = Tensor()
-        bias: Tensor = Tensor()
-        weight_count = 0
-        bias_count = 0
-        for key in normalized_tensor_dict:
-            if key.endswith(".weight"):
-                weight = normalized_tensor_dict[key]
-                weight_count += 1
-            elif key.endswith(".bias"):
-                bias = normalized_tensor_dict[key]
-                bias_count += 1
-        if weight_count != 1 or bias_count > 1:
-            raise ValueError(
-                "KAI W4A32 expects exactly one weight and at most one bias"
-            )
-        weight: Tensor = tvm_ffi.get_global_func(
+        weight: Tensor = normalized_tensor_dict[w_key]
+        bias: Tensor = normalized_tensor_dict[bias_keys[0]] if bias_keys else Tensor()
+        weight = tvm_ffi.get_global_func(
             "mllm.quantize_pack.KaiLinear_f32_qai8dxp_qsi4c32p_mxk_nxk"
         )(tile_cfg_name, weight, bias)
 
-        replace: bool = quantize_config["replace"]
-        rename: str = quantize_config["rename"] if not replace else None
-
-        if replace:
-            return {weight.name: weight}
-        else:
-            weight.set_name(rename)
-            return {rename: weight}
+        output_name = rename if rename else weight.name
+        if output_name != weight.name:
+            weight.set_name(output_name)
+        return {output_name: weight}
