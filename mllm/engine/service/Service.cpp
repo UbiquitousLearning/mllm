@@ -4,6 +4,7 @@
 #include <memory>
 #include <chrono>
 #include <optional>
+#include <stdexcept>
 
 #include "mllm/engine/service/Session.hpp"
 #include "mllm/engine/service/Service.hpp"
@@ -115,36 +116,68 @@ SessionPool& Service::sessionPool() { return sess_pool_; }
 
 void Service::workerLoop() {
   while (running_) {
+    std::string req_id;
+    std::string model_name = "<none>";
+    bool has_request = false;
+    bool finished_sent = false;
+    auto push_terminal_error = [&](const std::string& error_message) {
+      if (!has_request || req_id.empty() || finished_sent) { return; }
+      ResponseItem item;
+      item.id = req_id;
+      item.finished = true;
+      item.raw = "";
+      std::time_t now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+      item.payload = {
+          {"model", model_name},
+          {"created", now},
+          {"error", true},
+          {"error_message", error_message},
+          {"choices", nlohmann::json::array({{{"index", 0},
+                                              {"delta", {{"content", ""}}},
+                                              {"finish_reason", "error"}}})}};
+      resp_pool_.push(req_id, std::move(item));
+      finished_sent = true;
+    };
+
     try {
       if (auto req_opt = req_pool_.pop(); req_opt) {
         RequestItem& req = *req_opt;
-        auto session = sess_pool_.get(req.payload.value("model", "<none>"));
+        req_id = req.id;
+        model_name = req.payload.value("model", "<none>");
+        has_request = true;
+        auto session = sess_pool_.get(model_name);
+        if (!session) { throw std::runtime_error("session not found for model: " + model_name); }
 
-        session->streamGenerate(
-            req.payload, [this, req_payload = req.payload, req_id = req.id](const std::string& token, bool finished) {
-              ResponseItem item;
-              item.id = req_id;
-              item.finished = finished;
-              item.raw = token;
+        session->streamGenerate(req.payload,
+                                [this, req_payload = req.payload, req_id = req.id, &finished_sent](const std::string& token,
+                                                                                                   bool finished) {
+                                  if (finished) { finished_sent = true; }
+                                  ResponseItem item;
+                                  item.id = req_id;
+                                  item.finished = finished;
+                                  item.raw = token;
 
-              std::time_t now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+                                  std::time_t now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
 
-              // Make payload
-              item.payload = {
-                  {"model", req_payload["model"]},
-                  {"created", now},
-                  {"choices", nlohmann::json::array({{{"index", 0},
-                                                      {"delta", {{"content", token}}},
-                                                      {"finish_reason", finished ? "stop" : nlohmann::json(nullptr)}}})}};
+                                  // Make payload
+                                  item.payload = {
+                                      {"model", req_payload["model"]},
+                                      {"created", now},
+                                      {"choices", nlohmann::json::array(
+                                                      {{{"index", 0},
+                                                        {"delta", {{"content", token}}},
+                                                        {"finish_reason", finished ? "stop" : nlohmann::json(nullptr)}}})}};
 
-              resp_pool_.push(req_id, std::move(item));
-            });
+                                  resp_pool_.push(req_id, std::move(item));
+                                });
       } else {
         // pop return empty, which means service is stopped and queue is empty.
         break;
       }
+    } catch (const std::exception& error) {
+      push_terminal_error(error.what());
     } catch (...) {
-      // TODO
+      push_terminal_error("unknown service worker error");
     }
   }
 }
