@@ -47,10 +47,17 @@ MLLM_MAIN({
     std::string assistant_content;
 
     bool thinking_states = false;
+    bool request_failed = false;
 
     while (true) {
       std::string resp = mllm::service::getResponse("chat-multi");
       auto j = nlohmann::json::parse(resp);
+
+      if (j.value("error", false)) {
+        fmt::print(stderr, "\n[Error] {}\n", j.value("error_message", "request failed"));
+        request_failed = true;
+        break;
+      }
 
       if (j.contains("choices") && j["choices"].size() > 0 && j["choices"][0].contains("delta")
           && j["choices"][0]["delta"].contains("content")) {
@@ -78,10 +85,17 @@ MLLM_MAIN({
         assistant_content += delta;
       }
 
-      if (j.contains("choices") && j["choices"].size() > 0 && j["choices"][0].contains("finish_reason")
-          && j["choices"][0]["finish_reason"].is_string() && j["choices"][0]["finish_reason"].get<std::string>() == "stop") {
+      if (j.value("finished", false)
+          || (j.contains("choices") && j["choices"].size() > 0 && j["choices"][0].contains("finish_reason")
+              && j["choices"][0]["finish_reason"].is_string()
+              && j["choices"][0]["finish_reason"].get<std::string>() == "stop")) {
         break;
       }
+    }
+
+    if (request_failed) {
+      if (!history.empty() && history.back().value("role", "") == "user") { history.pop_back(); }
+      continue;
     }
 
     nlohmann::json assistant_msg;

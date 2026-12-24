@@ -395,14 +395,18 @@ class Qwen3Session final : public ::mllm::service::Session {
 
   void streamGenerate(const nlohmann::json& request,
                       const std::function<void(const nlohmann::json&, bool)>& callback) override {
-    // The cpu thread pool should start to work
-    mllm::cpu::wakeupHpcThreadPool();
-
     preprocessor::ChatTemplateRequest chat_request;
     chat_request.messages = request.at("messages");
     if (request.contains("tools")) { chat_request.tools = request.at("tools"); }
     chat_request.extra_context["enable_thinking"] = request.value("enable_thinking", false);
     auto inputs = chat_preprocessor_->render(chat_request);
+
+    // Wake the CPU thread pool only after request validation/rendering succeeds,
+    // and always idle it on scope exit (including exceptions).
+    mllm::cpu::wakeupHpcThreadPool();
+    struct HpcThreadPoolIdleGuard {
+      ~HpcThreadPoolIdleGuard() { mllm::cpu::idleHpcThreadPool(); }
+    } pool_guard;
 
     auto full_seq_idx = tokenizer_->convert2Ids(tokenizer_->tokenize(inputs)).toVector<int64_t>();
     ARGenerationArgs args;
@@ -496,9 +500,6 @@ class Qwen3Session final : public ::mllm::service::Session {
     // Cleanup session Context
     k_cache_addrs_ = {};
     v_cache_addrs_ = {};
-
-    // The cpu thread pool should idle to freeze cpu resource
-    mllm::cpu::idleHpcThreadPool();
   }
 
   void fromPreTrain(const std::string& model_path) override {

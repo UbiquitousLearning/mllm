@@ -101,6 +101,12 @@ MLLM_MAIN({
       std::string resp = mllm::service::getResponse("chat-probing");
       auto j = nlohmann::json::parse(resp);
 
+      if (j.value("error", false)) {
+        fmt::print(stderr, "\n[Error] {}\n", j.value("error_message", "request failed"));
+        if (!history.empty() && history.back().value("role", "") == "user") { history.pop_back(); }
+        break;
+      }
+
       if (j.contains("choices") && j["choices"].size() > 0) {
         auto& choice = j["choices"][0];
         auto content = choice["delta"]["content"];
@@ -137,7 +143,9 @@ MLLM_MAIN({
           std::fflush(stdout);
         }
 
-        if (choice["finish_reason"] == "stop") break;
+        if (j.value("finished", false) || choice["finish_reason"] == "stop") break;
+      } else if (j.value("finished", false)) {
+        break;
       }
     }
 

@@ -588,7 +588,6 @@ class Qwen3ProbingSession final : public ::mllm::service::Session {
 
   void streamGenerate(const nlohmann::json& request,
                       const std::function<void(const nlohmann::json&, bool)>& callback) override {
-    mllm::cpu::wakeupHpcThreadPool();
     auto messages = request["messages"];
 
     // 简短指令
@@ -612,6 +611,11 @@ class Qwen3ProbingSession final : public ::mllm::service::Session {
     if (request.contains("tools")) { chat_request.tools = request.at("tools"); }
     chat_request.extra_context["enable_thinking"] = request.value("enable_thinking", false);
     auto inputs = chat_preprocessor_->render(chat_request);
+
+    mllm::cpu::wakeupHpcThreadPool();
+    struct HpcThreadPoolIdleGuard {
+      ~HpcThreadPoolIdleGuard() { mllm::cpu::idleHpcThreadPool(); }
+    } pool_guard;
     auto full_seq_idx = tokenizer_->convert2Ids(tokenizer_->tokenize(inputs)).toVector<int64_t>();
 
     ARGenerationArgs args;
@@ -891,7 +895,6 @@ class Qwen3ProbingSession final : public ::mllm::service::Session {
     cache_->promote(full_seq_idx, k_cache_addrs_, v_cache_addrs_);
     k_cache_addrs_ = {};
     v_cache_addrs_ = {};
-    mllm::cpu::idleHpcThreadPool();
   }
 
   void fromPreTrain(const std::string& model_path) override {

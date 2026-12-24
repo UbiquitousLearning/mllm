@@ -63,24 +63,31 @@ void validateRequest(const ChatTemplateRequest& request) {
   }
 }
 
-// Recursively walks a JSON value looking for any control token inside a string.
-// `messages` and `tools` are data supplied by the caller and, transitively, by
-// the end user; `extra_context` is not scanned because template variables such
-// as bos_token are legitimately control tokens.
+void rejectControlTokensInString(const std::string& text, const std::vector<std::string>& control_tokens,
+                                 const std::string& path) {
+  for (const auto& token : control_tokens) {
+    if (!token.empty() && text.find(token) != std::string::npos) {
+      throw ChatTemplateInjectionError("chat template " + path + " contains the control token '" + token
+                                       + "'; message and tool content must not open or close a turn");
+    }
+  }
+}
+
+// Recursively walks a JSON value looking for any control token inside a string
+// or object key. `messages` and `tools` are data supplied by the caller and,
+// transitively, by the end user; `extra_context` is not scanned because
+// template variables such as bos_token are legitimately control tokens.
 void rejectControlTokensIn(const nlohmann::ordered_json& value, const std::vector<std::string>& control_tokens,
                            const std::string& path) {
   if (value.is_string()) {
-    const auto text = value.get<std::string>();
-    for (const auto& token : control_tokens) {
-      if (!token.empty() && text.find(token) != std::string::npos) {
-        throw ChatTemplateInjectionError("chat template " + path + " contains the control token '" + token
-                                         + "'; message and tool content must not open or close a turn");
-      }
-    }
+    rejectControlTokensInString(value.get<std::string>(), control_tokens, path);
     return;
   }
   if (value.is_object()) {
-    for (const auto& [key, child] : value.items()) { rejectControlTokensIn(child, control_tokens, path + "." + key); }
+    for (const auto& [key, child] : value.items()) {
+      rejectControlTokensInString(key, control_tokens, path + " key '" + key + "'");
+      rejectControlTokensIn(child, control_tokens, path + "." + key);
+    }
     return;
   }
   if (value.is_array()) {
@@ -356,7 +363,12 @@ class ChatPreprocessor::Impl {
 };
 
 ChatPreprocessorConfig tokenizerChatConfig(ChatTemplateBackend backend, const std::string& tokenizer_file) {
-  return {.backend = backend, .template_options = {.model_directory = std::filesystem::path(tokenizer_file).parent_path()}};
+  std::filesystem::path model_directory;
+  if (!tokenizer_file.empty()) {
+    model_directory = std::filesystem::path(tokenizer_file).parent_path();
+    if (model_directory.empty()) { model_directory = "."; }
+  }
+  return {.backend = backend, .template_options = {.model_directory = std::move(model_directory)}};
 }
 
 ChatPreprocessor::ChatPreprocessor(ChatPreprocessorConfig config, BuiltinChatTemplateRenderer builtin_renderer)
@@ -397,7 +409,7 @@ nlohmann::ordered_json ChatTemplateLoader::specialTokenContext(const ChatTemplat
     } else if (token.is_object() && token.contains("content") && token.at("content").is_string()) {
       context[name] = token.at("content").get<std::string>();
     } else if (token.is_null()) {
-      context[name] = nullptr;
+      continue;
     } else {
       throw ChatTemplateError(std::string("unsupported ") + name + " value in '" + tokenizer_config_path.string()
                               + "'; expected a string or an object with string content");
