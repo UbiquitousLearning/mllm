@@ -346,6 +346,42 @@ void CPULinearOp::forward(const std::vector<Tensor>& inputs, std::vector<Tensor>
                         thread_count);
       return;
     }
+    case aops::LinearImplTypes::kKaiLinear_f32_qsi8d32p_qai4c32p_mxk_nxk_qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod:
+    case aops::LinearImplTypes::kKaiLinear_f32_qsi8d32p_qai4c32p_mxk_nxk_qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm: {
+      using KaiAsymHelper = ::mllm::cpu::arm::KaiLinear_f32_qsi8d32p_qai4c32p_mxk_nxk;
+      using KaiAsymTile = KaiAsymHelper::Tiles;
+      auto M = input.shape()[input.shape().size() - 2];
+      auto K = options_.in_channels;
+      auto N = options_.out_channels;
+
+      KaiAsymHelper kai_helper;
+      const auto tile = kai_w4a32::shouldUseI8mmPrefill(M) ? KaiAsymTile::qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm
+                                                           : KaiAsymTile::qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod;
+      const int thread_count = kaiW4A32ThreadCount(M);
+      const int32_t work_space_size = static_cast<int32_t>(kai_helper.workspace_size(M, K, tile));
+      auto workspace = acquireKaiWorkspace(work_space_size, M);
+      kai_helper.matmul(o.ptr<mllm_fp32_t>(), input.ptr<mllm_fp32_t>(), weight_.ptr<mllm_byte_t>(), workspace.ptr<void>(), M, K,
+                        N, tile, thread_count);
+      return;
+    }
+    case aops::LinearImplTypes::kKaiLinear_f32_qsi8d32p_qai4c32p_mxk_nxk_qsi8d32p1x4_qai4c32p4x4_1x4_neon_dotprod:
+    case aops::LinearImplTypes::kKaiLinear_f32_qsi8d32p_qai4c32p_mxk_nxk_qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod: {
+      using KaiAsymHelper = ::mllm::cpu::arm::KaiLinear_f32_qsi8d32p_qai4c32p_mxk_nxk;
+      using KaiAsymTile = KaiAsymHelper::Tiles;
+      auto M = input.shape()[input.shape().size() - 2];
+      auto K = options_.in_channels;
+      auto N = options_.out_channels;
+
+      KaiAsymHelper kai_helper;
+      const auto tile = (M >= 4) ? KaiAsymTile::qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod
+                                 : KaiAsymTile::qsi8d32p1x4_qai4c32p4x4_1x4_neon_dotprod;
+      const int thread_count = kaiW4A32ThreadCount(M);
+      const int32_t work_space_size = static_cast<int32_t>(kai_helper.workspace_size(M, K, tile));
+      auto workspace = acquireKaiWorkspace(work_space_size, M);
+      kai_helper.matmul(o.ptr<mllm_fp32_t>(), input.ptr<mllm_fp32_t>(), weight_.ptr<mllm_byte_t>(), workspace.ptr<void>(), M, K,
+                        N, tile, thread_count);
+      return;
+    }
 #endif
     case aops::LinearImplTypes::kGGUF: {
       // use ggml matmul, which first try llamafile_sgemm, then fallback to ggml matmul

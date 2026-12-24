@@ -47,6 +47,7 @@
 
 // for f16_qsi8d32p_qai4c32p
 #include "kai_matmul_clamp_f16_qsi8d32p_qai4c32p_interface.h"
+#include "kai_matmul_clamp_f32_qsi8d32p_qai4c32p_interface.h"
 
 // mllm
 #include "mllm/core/DataTypes.hpp"
@@ -248,6 +249,33 @@ struct KaiLinear_f16_qsi8d32p_qai4c32p_mxk_nxk {
                              float* rhs_scales_fp32);
 
   static std::unordered_map<Tiles, kai_matmul_clamp_f16_qsi8d32p_qai4c32p_ukernel> ukernels_;
+};
+
+struct KaiLinear_f32_qsi8d32p_qai4c32p_mxk_nxk {
+ public:
+  enum class Tiles : uint8_t {
+    qsi8d32p1x4_qai4c32p4x4_1x4_neon_dotprod,
+    qsi8d32p1x8_qai4c32p4x8_1x4_neon_dotprod,
+    qsi8d32p4x4_qai4c32p4x4_8x4_neon_dotprod,
+    qsi8d32p4x8_qai4c32p4x8_8x4_neon_i8mm,
+  };
+
+  inline bool need_pack_lhs() { return true; }
+
+  inline bool need_pack_rhs() { return true; }
+
+  size_t workspace_size(int M, int K, Tiles tile_cfg);
+
+  size_t quant_pack_rhs_size(int N, int K, Tiles tile_cfg);
+
+  void quant_pack_rhs_offline(uint8_t* __restrict__ packed_weight, const float* __restrict__ rhs,
+                              const float* __restrict__ bias, int N, int K, Tiles tile_cfg);
+
+  void matmul(float* __restrict__ dst, const float* __restrict__ lhs_fp32, const uint8_t* packed_weight_bias, void* workspace,
+              int M, int K, int N, Tiles tile_cfg, int thread_count);
+
+ private:
+  static std::unordered_map<Tiles, kai_matmul_clamp_f32_qsi8d32p_qai4c32p_ukernel> ukernels_;
 };
 
 }  // namespace mllm::cpu::arm

@@ -424,4 +424,126 @@ TVM_FFI_STATIC_INIT_BLOCK() {
 
         return mllm::ffi::Tensor(new_weights);
       });
+
+  refl::GlobalDef().def(
+      "mllm.quantize_pack.KaiLinear_f32_qai8dxp_qsi4c32p_mxk_nxk_prequant",
+      [](const std::string& tile_cfg_name, const mllm::ffi::Tensor& ffi_qweight, const mllm::ffi::Tensor& ffi_scales,
+         const mllm::ffi::Tensor& ffi_bias) -> mllm::ffi::Tensor {
+        auto qweight = ffi_qweight.get()->mllm_tensor_;
+        auto scales = ffi_scales.get()->mllm_tensor_;
+        auto bias = ffi_bias.get()->mllm_tensor_;
+
+        auto qweight_shape = qweight.shape();
+        if (qweight_shape.size() != 2 || qweight_shape[0] <= 0 || qweight_shape[1] <= 0 || qweight.dtype() != mllm::kInt8) {
+          throw std::invalid_argument("KAI W4A32 pre-quantized packing requires a non-empty rank-2 int8 qweight tensor");
+        }
+        const auto out_channels = qweight_shape[0];
+        const auto in_channels = qweight_shape[1];
+        if ((in_channels % 32) != 0) {
+          throw std::invalid_argument("KAI W4A32 pre-quantized packing requires in_channels divisible by 32");
+        }
+        auto scales_shape = scales.shape();
+        if (scales_shape.size() != 2 || scales_shape[0] != out_channels || scales_shape[1] != in_channels / 32
+            || scales.dtype() != mllm::kUInt16) {
+          throw std::invalid_argument("KAI W4A32 pre-quantized scales must be uint16 [out_channels, in_channels / 32]");
+        }
+        if (bias) {
+          auto bias_shape = bias.shape();
+          if (bias_shape.size() != 1 || bias_shape[0] != out_channels || bias.dtype() != mllm::kFloat32) {
+            throw std::invalid_argument("KAI W4A32 bias must be a float32 vector matching the output channels");
+          }
+        }
+
+        const auto new_weights_size = ::mllm::cpu::common::kaiW4A32PackedSize(out_channels, in_channels, tile_cfg_name);
+        if (new_weights_size > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+          throw std::overflow_error("KAI W4A32 packed tensor exceeds the supported tensor dimension");
+        }
+
+        mllm::Tensor new_weights = mllm::Tensor::empty({static_cast<int>(new_weights_size)}, mllm::kByte, mllm::kCPU).alloc();
+        ::mllm::cpu::common::kaiW4A32PackPreQuantized(
+            new_weights.ptr<mllm::mllm_byte_t>(), qweight.ptr<mllm::mllm_int8_t>(), scales.ptr<mllm::mllm_uint16_t>(),
+            bias ? bias.ptr<mllm::mllm_fp32_t>() : nullptr, out_channels, in_channels, tile_cfg_name);
+        new_weights.setName(qweight.name());
+        return mllm::ffi::Tensor(new_weights);
+      });
+
+  refl::GlobalDef().def(
+      "mllm.quantize_pack.KaiLinear_f32_qsi8d32p_qai4c32p_mxk_nxk",
+      [](const std::string& tile_cfg_name, const mllm::ffi::Tensor& ffi_weight,
+         const mllm::ffi::Tensor& ffi_bias) -> mllm::ffi::Tensor {
+        auto weight = ffi_weight.get()->mllm_tensor_;
+        auto bias = ffi_bias.get()->mllm_tensor_;
+
+        auto weight_shape = weight.shape();
+        if (weight_shape.size() != 2 || weight_shape[0] <= 0 || weight_shape[1] <= 0 || weight.dtype() != mllm::kFloat32) {
+          throw std::invalid_argument("KAI qai4c32p packing requires a non-empty rank-2 float32 weight tensor");
+        }
+        const auto out_channels = weight_shape[0];
+        const auto in_channels = weight_shape[1];
+        if (bias) {
+          auto bias_shape = bias.shape();
+          if (bias_shape.size() != 1 || bias_shape[0] != out_channels || bias.dtype() != mllm::kFloat32) {
+            throw std::invalid_argument("KAI qai4c32p bias must be a float32 vector matching the output channels");
+          }
+        }
+
+        const auto new_weights_size = ::mllm::cpu::common::kaiQai4c32pPackedSize(out_channels, in_channels, tile_cfg_name);
+        if (new_weights_size > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+          throw std::overflow_error("KAI qai4c32p packed tensor exceeds the supported tensor dimension");
+        }
+        mllm::Tensor new_weights = mllm::Tensor::empty({static_cast<int>(new_weights_size)}, mllm::kByte, mllm::kCPU).alloc();
+        ::mllm::cpu::common::kaiQai4c32pQuantizeAndPack(new_weights.ptr<mllm::mllm_byte_t>(), weight.ptr<mllm::mllm_fp32_t>(),
+                                                        bias ? bias.ptr<mllm::mllm_fp32_t>() : nullptr, out_channels,
+                                                        in_channels, tile_cfg_name);
+        new_weights.setName(weight.name());
+        return mllm::ffi::Tensor(new_weights);
+      });
+
+  refl::GlobalDef().def(
+      "mllm.quantize_pack.KaiLinear_f32_qsi8d32p_qai4c32p_mxk_nxk_prequant",
+      [](const std::string& tile_cfg_name, const mllm::ffi::Tensor& ffi_qweight, const mllm::ffi::Tensor& ffi_scales,
+         const mllm::ffi::Tensor& ffi_offsets, const mllm::ffi::Tensor& ffi_bias) -> mllm::ffi::Tensor {
+        auto qweight = ffi_qweight.get()->mllm_tensor_;
+        auto scales = ffi_scales.get()->mllm_tensor_;
+        auto offsets = ffi_offsets.get()->mllm_tensor_;
+        auto bias = ffi_bias.get()->mllm_tensor_;
+
+        auto qweight_shape = qweight.shape();
+        if (qweight_shape.size() != 2 || qweight_shape[0] <= 0 || qweight_shape[1] <= 0 || qweight.dtype() != mllm::kInt8) {
+          throw std::invalid_argument("KAI qai4c32p pre-quantized packing requires a non-empty rank-2 int8 qweight tensor");
+        }
+        const auto out_channels = qweight_shape[0];
+        const auto in_channels = qweight_shape[1];
+        if ((in_channels % 32) != 0) {
+          throw std::invalid_argument("KAI qai4c32p pre-quantized packing requires in_channels divisible by 32");
+        }
+        auto scales_shape = scales.shape();
+        if (scales_shape.size() != 2 || scales_shape[0] != out_channels || scales_shape[1] != in_channels / 32
+            || scales.dtype() != mllm::kFloat32) {
+          throw std::invalid_argument("KAI qai4c32p pre-quantized scales must be float32 [out_channels, in_channels / 32]");
+        }
+        auto offsets_shape = offsets.shape();
+        if (offsets_shape.size() != 2 || offsets_shape[0] != out_channels || offsets_shape[1] != in_channels / 32
+            || offsets.dtype() != mllm::kFloat32) {
+          throw std::invalid_argument("KAI qai4c32p pre-quantized offsets must be float32 [out_channels, in_channels / 32]");
+        }
+        if (bias) {
+          auto bias_shape = bias.shape();
+          if (bias_shape.size() != 1 || bias_shape[0] != out_channels || bias.dtype() != mllm::kFloat32) {
+            throw std::invalid_argument("KAI qai4c32p bias must be a float32 vector matching the output channels");
+          }
+        }
+
+        const auto new_weights_size = ::mllm::cpu::common::kaiQai4c32pPackedSize(out_channels, in_channels, tile_cfg_name);
+        if (new_weights_size > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+          throw std::overflow_error("KAI qai4c32p packed tensor exceeds the supported tensor dimension");
+        }
+        mllm::Tensor new_weights = mllm::Tensor::empty({static_cast<int>(new_weights_size)}, mllm::kByte, mllm::kCPU).alloc();
+        ::mllm::cpu::common::kaiQai4c32pPackPreQuantized(
+            new_weights.ptr<mllm::mllm_byte_t>(), qweight.ptr<mllm::mllm_int8_t>(), scales.ptr<mllm::mllm_fp32_t>(),
+            offsets.ptr<mllm::mllm_fp32_t>(), bias ? bias.ptr<mllm::mllm_fp32_t>() : nullptr, out_channels, in_channels,
+            tile_cfg_name);
+        new_weights.setName(qweight.name());
+        return mllm::ffi::Tensor(new_weights);
+      });
 }
