@@ -120,4 +120,40 @@ void kaiW4A32QuantizeAndPack(uint8_t* packed_weight, const float* weight, const 
                                             scaleStride(in_channels), packed_weight, 0, &params);
 }
 
+void kaiW4A32PackPreQuantized(uint8_t* packed_weight, const int8_t* qweight, const uint16_t* bf16_scales, const float* bias,
+                              size_t out_channels, size_t in_channels, std::string_view tile_name) {
+  if (packed_weight == nullptr || qweight == nullptr || bf16_scales == nullptr) {
+    throw std::invalid_argument("KAI W4A32 pre-quantized packing requires non-null output, qweight, and scale buffers");
+  }
+  (void)kaiW4A32PackedSize(out_channels, in_channels, tile_name);
+  const auto tile = kaiW4A32TileFromName(tile_name);
+
+  const size_t row_stride = nativeStride(in_channels);
+  std::vector<uint8_t> quantized(out_channels * row_stride, 0);
+
+  for (size_t row = 0; row < out_channels; ++row) {
+    const int8_t* src_row = qweight + row * in_channels;
+    uint8_t* dst_row = quantized.data() + row * row_stride;
+    for (size_t col = 0; col < in_channels; col += 2) {
+      const int32_t v0 = src_row[col];
+      const int32_t v1 = src_row[col + 1];
+      if (v0 < -8 || v0 > 7 || v1 < -8 || v1 > 7) {
+        throw std::invalid_argument("KAI W4A32 pre-quantized qweight values must lie in [-8, 7]");
+      }
+      const uint8_t n0 = static_cast<uint8_t>(v0 + 8);
+      const uint8_t n1 = static_cast<uint8_t>(v1 + 8);
+      dst_row[col / 2] = static_cast<uint8_t>(n0 | (n1 << 4));
+    }
+  }
+
+  kai_rhs_pack_nxk_qsi4c32p_qsu4c32s1s0_params params{
+      .lhs_zero_point = 1,
+      .rhs_zero_point = 8,
+      .scale_dt = kai_dt_bf16,
+  };
+  kai_run_rhs_pack_nxk_qsi4c32p_qsu4c32s1s0(1, out_channels, in_channels, tile.nr, tile.kr, tile.sr, kBlockLength,
+                                            quantized.data(), row_stride, bias, bf16_scales, scaleStride(in_channels),
+                                            packed_weight, 0, &params);
+}
+
 }  // namespace mllm::cpu::common

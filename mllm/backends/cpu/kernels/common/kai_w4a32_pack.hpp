@@ -33,4 +33,13 @@ size_t kaiW4A32PackedSize(size_t out_channels, size_t in_channels, std::string_v
 void kaiW4A32QuantizeAndPack(uint8_t* packed_weight, const float* weight, const float* bias, size_t out_channels,
                              size_t in_channels, std::string_view tile_name);
 
+// Packs pre-quantized int4 weights (stored as int8 values in [-8, 7] with shape
+// [out_channels, in_channels]) and per-block-32 BF16 scales (raw uint16 bits
+// with shape [out_channels, in_channels / 32]), plus an optional float32 bias,
+// directly into KleidiAI's qsi4c32p layout without re-quantizing.
+// Throws std::invalid_argument for null required buffers, invalid dimensions,
+// out-of-range qweight values, or an unsupported tile_name.
+void kaiW4A32PackPreQuantized(uint8_t* packed_weight, const int8_t* qweight, const uint16_t* bf16_scales, const float* bias,
+                              size_t out_channels, size_t in_channels, std::string_view tile_name);
+
 }  // namespace mllm::cpu::common
