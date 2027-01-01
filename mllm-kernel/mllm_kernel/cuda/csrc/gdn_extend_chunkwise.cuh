@@ -72,7 +72,7 @@
 //       bk_t = β_t · k̂_t
 //       pw[i] = <W_smem[i,:], bk_t>  for i < t   (batched warp-reduce)
 //       pk[i] = <K_smem[i,:], bk_t>  for i < t   (batched warp-reduce)
-//       W_smem[t,k] = bk_t[k] − Σ_i K_smem[i,k]·pw[i]
+//       W_smem[t,k] = bk_t[k] − Σ_i W_smem[i,k]·pk[i]
 //       SW_smem[t,v] = <S_0[v,:], W_smem[t,:]>         (block_reduce_bv)
 //       U_smem[t,v] = (β_t/γ_t)·v_t[v] − Σ_i U_smem[i,v]·pk[i]
 //                     (guarded: 0 when γ_t underflows)
@@ -352,7 +352,7 @@ __global__ void gdn_extend_chunkwise_kernel(
             float w_corr = 0.f;
             float u_corr = 0.f;
             for (int i = 0; i < t_loc; i++) {
-                w_corr += K_smem[i * BLOCK_K + k_idx] * pw_smem[i];
+                w_corr += W_smem[i * BLOCK_K + k_idx] * pk_smem[i];
                 if (k_idx < BV) u_corr += U_smem[i * BV + k_idx] * pk_smem[i];
             }
 
